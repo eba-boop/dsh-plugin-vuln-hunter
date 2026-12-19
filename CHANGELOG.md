@@ -1,5 +1,20 @@
 # 更新日志
 
+## v0.13.0
+
+- **范围缺口闭环（不再静默跳过公网目标）**：
+  - 未授权的公网目标（资产 IP 或域名解析到的公网地址）不再导致整份授权清单报错，也不再被静默跳过，而是列入 `scopeGaps[{ name, target, address, reason: 'public-not-authorized', level: 'high', title, detail }]`，同时作为 `category: 'scope'` 的高风险项进入 `risks`，并出现在正文、Markdown 报告、HTML 卡片红色告警条、趋势看板顶部、Webhook 触发原因与通用 JSON、`asset_inventory` 台账（行状态为“未扫描（公网未授权）”）。
+  - 授权支持**资产级放行**：资产条目加 `"allowPublic": true`（或沿用 `allowPublicTargets: true`）后才会实际扫描该公网目标；结果项新增 `isPublic` 字段。
+  - 新增风险级别 **`critical`（紧急）**：已放行的公网目标上，确认暴露服务、旧 TLS 协议由 high 升为 critical，弱套件由 medium 升为 high，未确认敏感端口由 info 升为 medium，标题追加“（公网）”。
+  - 服务识别新增 VNC（任意端口识别 `RFB xxx.xxx` 横幅），敏感端口新增 23 Telnet、445 SMB、5901 VNC。
+- **趋势看板与历史兼容**：
+  - 新增工具 `asset_dashboard(path, output?)`（共 7 个工具）与 CLI `vuln-hunter dashboard`：读取历史快照生成单文件离线 HTML 趋势看板（开放端口趋势、风险等级堆叠趋势、最近变化、快照时间线、端口生命周期、范围缺口告警），内联 SVG、无外部资源、支持深色模式与打印。
+  - 快照新增 `summary`（各等级风险数、开放端口、EOL、范围缺口、新增/关闭/变化数、目标数、执行检查数、是否部分执行）与 `scopeGaps`；v0.12 及更早的快照自动兼容并在看板上标注“早期快照”。
+  - 单次 `asset_scan` 的 HTML 卡片与 Markdown 报告新增“巡检趋势”段落（最近 12 次快照迷你图）；本次没有可扫描目标时不再写入空快照。
+  - 新增 CLI `vuln-hunter scope <授权清单>`：扫描前先看清目标分类（内网 / 回环 / 域名 / 公网已授权）、计划连接数与范围缺口。
+- **常驻巡检与系统定时任务**：`scripts/asset-watch.mjs` 新增 `--watch`、`--every <N><s|m|h|d>`、`--max-runs`、`--dashboard`、`--dashboard-output`、`--install-task`、`--uninstall-task`、`--task-status`、`--print-task`、`--task-name`、`--task-time HH:MM`、`--no-dashboard`；Windows 用 `schtasks`、Linux 用 `crontab`、macOS 用 `LaunchAgent`；每轮重新读取授权清单并可选刷新趋势看板；Webhook 触发原因新增范围缺口与紧急项。
+- 自检扩到 25 项（新增 [23] 范围缺口闭环与公网风险上调、[24] 趋势看板与旧快照兼容、[25] 常驻巡检与定时任务预览）。
+
 ## v0.12.0
 
 - `asset_scan` 与 `scripts/asset-watch.mjs` 新增 **Webhook 通知**：

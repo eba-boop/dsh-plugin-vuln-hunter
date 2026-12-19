@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-vuln-hunter",
-  "version": "0.12.0",
-  "description": "DeepSeek Harness 插件与独立 CLI：查询 OSV/EPSS/KEV 漏洞情报并排风险优先级，扫描依赖清单与 lockfile、生成 Markdown 报告、确认后的安全修复，以及授权范围内的非侵入式资产盘点（指纹 OSV 核对、TLS/证书/安全响应头/危险服务暴露风险、endoflife.date EOL 核对、HTML 巡检卡片、资产台账导出、企业微信/钉钉/飞书/通用 JSON Webhook 推送）。提供独立命令行入口与 CI 门禁（SARIF / --fail-on）。",
+  "version": "0.13.0",
+  "description": "DeepSeek Harness 插件与独立 CLI：查询 OSV/EPSS/KEV 漏洞情报并排风险优先级，扫描依赖清单与 lockfile、生成 Markdown 报告、确认后的安全修复，以及授权范围内的非侵入式资产盘点（指纹 OSV 核对、TLS/证书/安全响应头/危险服务暴露风险、endoflife.date EOL 核对、范围缺口闭环与公网暴露面上调、HTML 巡检卡片、离线趋势看板、资产台账导出、常驻巡检与系统定时任务注册、企业微信/钉钉/飞书/通用 JSON Webhook 推送）。提供独立命令行入口与 CI 门禁（SARIF / --fail-on）。",
   "type": "module",
   "main": "index.js",
   "bin": {
@@ -39,6 +39,8 @@
     "vulnerability",
     "sarif",
     "webhook",
+    "dashboard",
+    "asset-inventory",
     "cli"
   ],
   "license": "MIT",

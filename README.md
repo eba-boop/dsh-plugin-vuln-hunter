@@ -12,7 +12,7 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
    - `git clone https://github.com/eba-boop/dsh-plugin-vuln-hunter.git`
    - 或在仓库页面 **Code → Download ZIP** 后解压到任意目录（目录路径建议不含空格和中文）
 2. 打开 DeepSeek Harness → 侧栏「插件」→「添加插件」→ 填入插件目录的**绝对路径**（含 `package.json` 和 `index.js` 的那一层）→ 保存并启用。
-3. 可选自检（应输出 22 项全部通过，需要联网访问 OSV / EPSS / KEV / endoflife.date）：
+3. 可选自检（应输出 25 项全部通过，需要联网访问 OSV / EPSS / KEV / endoflife.date）：
    ```bash
    node scripts/selftest.mjs
    ```
@@ -40,26 +40,29 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
   - `apply=true`（需用户明确确认）：先把清单备份为 `<清单>.bak-<时间戳>`，再改写 `package.json` 或 `requirements*.txt` 的版本声明；随后自动复扫并对比漏洞数。
   - `install=true`（仅 npm 且需 `apply=true`）：在清单目录执行 `npm install --no-audit --no-fund`，自动生成/更新 lockfile。
   - 不支持直接修改 lockfile；`install=true` 单独使用会被拒绝。
-- `asset_scan(path, confirm?, output?, history?, webhook?, webhookType?, webhookSecret?, webhookAlways?)`：**授权资产扫描**（非侵入式盘点）。读取授权范围清单 JSON，只扫描清单里登记的目标与端口，做 TCP 连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头与服务横幅识别，自动给出**配置与暴露面风险**、**服务指纹 OSV 漏洞核对**与 **endoflife.date 生命周期（EOL）核对**，可选输出 Markdown 报告或**单文件 HTML 巡检卡片**（`output` 以 `.md` 结尾写 Markdown，以 `.html` 结尾写可离线打开的卡片，支持深色模式与打印，无任何外部资源；卡片同样展示风险与 EOL 段落），可选把结果推送到 Webhook：
+- `asset_scan(path, confirm?, output?, history?, webhook?, webhookType?, webhookSecret?, webhookAlways?)`：**授权资产扫描**（非侵入式盘点）。读取授权范围清单 JSON，只扫描清单里登记的目标与端口，做 TCP 连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头与服务横幅识别，自动给出**配置与暴露面风险**（含 `critical` 紧急级别）、**服务指纹 OSV 漏洞核对**与 **endoflife.date 生命周期（EOL）核对**，可选输出 Markdown 报告或**单文件 HTML 巡检卡片**（`output` 以 `.md` 结尾写 Markdown，以 `.html` 结尾写可离线打开的卡片，支持深色模式与打印，无任何外部资源；卡片与报告内嵌最近巡检趋势并展示范围缺口），可选把结果推送到 Webhook：
   - 省略 `confirm`：**dry-run 预检**，校验授权与范围并返回计划，不发起任何网络请求。
   - `confirm` 必须与清单中的 `authorizationRef` 完全一致才会真正发包；不一致直接拒绝，且不发包。
-  - 清单必填 `scope`、`authorizedBy`、`authorizationRef`、`validFrom`、`validUntil`、`assets`；`allowPublicTargets` 默认 `false`，公网目标必须在清单里显式设为 `true`。
+  - 清单必填 `scope`、`authorizedBy`、`authorizationRef`、`validFrom`、`validUntil`、`assets`；公网目标支持两种显式放行方式：资产级 `"allowPublic": true`（最小授权，推荐）或清单级 `"allowPublicTargets": true`（默认 `false`）。
+  - **范围缺口（公网目标未授权）不再静默丢弃，也不再拖垮整份清单**：未获授权放行的公网 IP（或域名解析到的公网地址）不会被扫描，而是列入 `scopeGaps`（字段 `name/target/address/reason/level/title/detail`，`reason=public-not-authorized`），同时作为 `category=scope` 的高风险项写入 `risks`，在正文、Markdown、HTML 卡片、趋势看板、Webhook 原因与 `asset_inventory` 台账中显式告警；其余已授权目标照常扫描。确认授权后给对应资产加 `"allowPublic": true` 并复扫即可关闭缺口。若本次没有任何可扫描目标，则不写入空快照污染历史。
   - 支持单个 IP、IPv4 CIDR（单次最多展开 64 个地址，自动剔除网络号/广播地址）、域名（执行时解析，最多取 4 个地址，HTTPS 带 SNI）。
   - 硬上限：64 个目标、每目标最多 24 个端口、总计最多 1200 次连接；并发 8；TCP 连接超时 1.5s；HTTP/TLS 读超时 1.2s。
-  - 直接拒绝：云元数据/链路本地地址（`169.254.0.0/16`、`fe80::`）、组播与保留地址、`0.0.0.0`、超出上限的网段；域名解析到越界地址时在发包前中止；授权过期或未生效直接拒绝。
+  - 直接拒绝：云元数据/链路本地地址（`169.254.0.0/16`、`fe80::`）、组播与保留地址、`0.0.0.0`、超出上限的网段；域名解析到越界地址时在发包前中止；授权过期或未生效直接拒绝。域名解析到未授权的公网地址时不会中止整次扫描，而是跳过该地址并列入范围缺口。
   - 只做连通性与指纹识别：不做漏洞验证或利用、不发送攻击载荷、不尝试登录或绕过认证、不做目录爆破或压力测试。
-  - 端口探测顺序：TCP 连接 → 443/8443/9443 先做 TLS 握手并读证书、协商协议版本与加密套件 → 发一次 `HEAD /` 取状态码、`Server`/`X-Powered-By` 等响应头并检查安全响应头 → 非 HTTP 服务记录首行横幅（如 SSH banner）。
-  - **巡检历史与对比**（`history` 默认 `true`）：每次实际扫描后把结果写入授权清单同目录的 `.vuln-hunter-history/<清单名>-<哈希>.json`（最多保留最近 30 次），并与上一次快照对比：新增开放端口 `diff.added`、已关闭端口 `diff.removed`、指纹或状态变化 `diff.changed`（协议、HTTP 状态、Server、证书主题/签发者/到期、横幅）。首次扫描 `diff.baseline=true`；`history=false` 时不读写快照也不对比。历史文件读写失败不影响扫描本身，只在 `warnings` 中提示。
+  - 端口探测顺序：TCP 连接 → 443/8443/9443 先做 TLS 握手并读证书、协商协议版本与加密套件 → 发一次 `HEAD /` 取状态码、`Server`/`X-Powered-By` 等响应头并检查安全响应头 → 非 HTTP 服务记录首行横幅（如 SSH banner、VNC `RFB 003.008`）。
+  - **巡检历史与对比**（`history` 默认 `true`）：每次实际扫描后把结果与摘要（`summary`：开放端口数、各风险等级数量、EOL 问题数、范围缺口数、新增/关闭/变化数、公网目标数）写入授权清单同目录的 `.vuln-hunter-history/<清单名>-<哈希>.json`（最多保留最近 30 次），并与上一次快照对比：新增开放端口 `diff.added`、已关闭端口 `diff.removed`、指纹或状态变化 `diff.changed`（协议、HTTP 状态、Server、证书主题/签发者/到期、横幅）。首次扫描 `diff.baseline=true`；`history=false` 时不读写快照也不对比。历史文件读写失败不影响扫描本身，只在 `warnings` 中提示。结果项新增 `isPublic` 标记目标是否公网地址。
   - **服务指纹 OSV 核对**：把识别到的产品与版本映射到 OSV 生态包后查询已知漏洞，并复用 EPSS/KEV 富化。当前映射表覆盖 16 类产品：`Jetty(x.y.z)` → Maven `org.eclipse.jetty:jetty-server`、`Undertow/x.y.z` → Maven `io.undertow:undertow-core`、`gunicorn/x.y.z` → PyPI `gunicorn`、`Werkzeug/x.y.z` → PyPI `werkzeug`、`TwistedWeb/x.y.z` → PyPI `Twisted`、`CherryPy/x.y.z` → PyPI `CherryPy`、`waitress/x.y.z` → PyPI `waitress`、`TornadoServer/x.y.z` → PyPI `tornado`、`aiohttp/x.y.z` → PyPI `aiohttp`、`uvicorn/x.y.z` → PyPI `uvicorn`、`daphne/x.y.z` → PyPI `daphne`、`mod_wsgi/x.y.z` → PyPI `mod_wsgi`、`meinheld/x.y.z` → PyPI `meinheld`、`WEBrick/x.y.z` → RubyGems `webrick`、`Phusion Passenger(R) x.y.z` → RubyGems `passenger`、`Cowboy/x.y.z` → Hex `cowboy`。其他常见产品（nginx、Apache、IIS、PHP、OpenSSH、OpenResty）以及响应头不含版本的产品（Apache-Coyote/Tomcat、Kestrel、Express、Caddy、Hypercorn、无版本的 uvicorn/Puma）在 `fingerprintUnmapped` 中明确标注“OSV 未覆盖或响应头不含可映射版本，未查询”。结果字段 `fingerprintChecks` 包含产品、版本、匹配包、漏洞列表与 EPSS/KEV；单次最多核对 20 个指纹。指纹来自响应头/横幅，可能被改写或与底层组件不一致，命中结果需人工确认。
-  - **配置与暴露面风险识别**（`risks` 数组，字段 `name/address/port/category/level/title/detail`，`level` 为 `high/medium/low/info`，按级别从高到低排序）：
+  - **配置与暴露面风险识别**（`risks` 数组，字段 `name/address/port/category/level/title/detail`，`level` 为 `critical/high/medium/low/info` 即 紧急/高/中/低/提示，按级别从高到低排序）：
     - TLS 配置：本次握手协商为 TLS 1.0/1.1 判为高风险；协商到 RC4/3DES/DES/EXPORT/NULL/MD5/匿名类弱套件判为中风险（只反映实际协商结果，不主动降级探测旧协议）。
     - 证书：已过期高风险；30 天内到期中风险；主题与签发者相同的自签名证书为低风险提示。
     - 安全响应头：检查 `Content-Security-Policy`、`Strict-Transport-Security`（仅 HTTPS）、`X-Frame-Options`（CSP 含 `frame-ancestors` 时不要求）、`X-Content-Type-Options`、`Referrer-Policy`、`Permissions-Policy`；缺失 CSP/HSTS 判中风险，其余缺失判低风险，同一端口汇总为一条。
-    - 疑似高危服务暴露：仅凭响应头/横幅识别，不发认证或业务命令——Redis（`-ERR/-NOAUTH/-DENIED` 等错误横幅）、MongoDB（原生端口 HTTP 提示横幅）、Docker Remote API（`Server: Docker/...` 或 `Api-Version` 响应头；明文为高风险，TLS 为中风险）、Elasticsearch（`X-Elastic-Product` 响应头）、Memcached（11211 端口 `ERROR` 响应），命中为高风险并给出加固建议。
-    - 敏感端口开放：2375/2376、6379、27017/27018、9200/9300、11211、2181、2379、5984、5601、10250、15672、3306、5432、1433、1521、3389、5900 等，若未能确认服务仅作 `info` 级人工核实提示。
+    - 疑似高危服务暴露：仅凭响应头/横幅识别，不发认证或业务命令——VNC 远程桌面（任意端口的 `RFB 003.xxx` 握手横幅，如 16900 等自定义端口也能识别）、Redis（`-ERR/-NOAUTH/-DENIED` 等错误横幅）、MongoDB（原生端口 HTTP 提示横幅）、Docker Remote API（`Server: Docker/...` 或 `Api-Version` 响应头；明文为高风险，TLS 为中风险）、Elasticsearch（`X-Elastic-Product` 响应头）、Memcached（11211 端口 `ERROR` 响应），命中为高风险并给出加固建议。
+    - 敏感端口开放：23、445、2375/2376、6379、27017/27018、9200/9300、11211、2181、2379、5984、5601、10250、15672、3306、5432、1433、1521、3389、5900/5901 等，若未能确认服务仅作 `info` 级人工核实提示。
+    - **公网目标暴露面上调**（目标地址为公网且已在清单中授权放行时）：已确认的高危暴露服务（VNC/Redis/MongoDB/Docker API/Elasticsearch/Memcached）由 `high` 上调为 `critical`（紧急）；旧 TLS 协议（TLS 1.0/1.1）由 `high` 上调为 `critical`；弱加密套件由 `medium` 上调为 `high`；未确认的敏感端口由 `info` 上调为 `medium`。未授权放行的公网目标不会被扫描，而是以 `scope` 类别的范围缺口风险（`high`）持续告警。
   - **生命周期（EOL）核对**（`eolChecks` / `eolUnsupported`）：通过公开接口 endoflife.date 判断产品版本是否已停止维护，覆盖 nginx、Apache HTTP Server、PHP、OpenSSL、Docker Engine、Apache Tomcat（同一端口响应头/横幅中出现的多个产品会分别核对，如 `Apache + OpenSSL + PHP`）。版本按最长数字前缀匹配周期（`1.18.0→1.18`、`1.1.1k→1.1.1`、`24.0.7→24.0`）；状态 `eol`（已停止维护）/`eol-soon`（90 天内停止维护）/`supported`/`unknown`（未匹配周期）/`error`（接口失败）；`outdated=true` 表示低于该周期最新补丁版本；EOL 与即将 EOL 会汇总进 `risks`。OpenSSH、OpenResty、Microsoft IIS 未被 endoflife.date 收录，在 `eolUnsupported` 中明确提示未判断（请以发行版/厂商支持周期为准）。单次最多核对 30 个产品指纹；周期数据在系统临时目录缓存 24 小时，接口失败时短时使用过期缓存并在结果中标记错误，不阻断扫描。
-  - **Webhook 通知**（可选，`webhook` + 可选 `webhookType` / `webhookSecret` / `webhookAlways`）：仅在 `confirm` 生效且实际扫描后发送；dry-run 只校验参数不发送。默认仅在有新增开放端口、指纹或状态变化、证书 30 天内到期/已过期、EOL 或即将 EOL、高风险项时推送，`webhookAlways=true` 时每次扫描都推送（巡检日报）。`webhookType` 默认 `auto`，按域名识别企业微信（`qyapi.weixin.qq.com`）、钉钉（`oapi.dingtalk.com`）、飞书（`open.feishu.cn` / `open.larksuite.com`）机器人，其他地址发通用 JSON；内网或自建机器人可用 `webhookType` 显式指定格式。钉钉与飞书支持“加签”密钥（`webhookSecret`，只用于本地计算签名，不写入任何输出）；企业微信与通用 JSON 不支持加签。推送失败不影响扫描结果与退出码，错误记录在 `notification.error` 并在正文提示；返回字段 `notification = { attempted, sent, type, reasons, error }`，`reasons` 列出本次推送的原因。实际发送前建议先用测试群验证机器人关键词/加签设置。
-- `asset_inventory(path, output?, format?)`：从授权范围清单与巡检历史快照**导出资产清单**（`csv` 默认 / `json` / `md`），包含资产名称、目标、地址、端口、协议、HTTP 状态、服务指纹、TLS 证书主题与到期、状态、首次发现、最近发现时间。只读取本地文件并写一个导出文件，**不发起任何网络请求**。尚无巡检快照时导出登记资产并标记“未扫描”；授权过期仍可导出历史结果，但会给出提醒。CSV 带 UTF-8 BOM，并对以 `= + - @` 开头的单元格做防公式注入处理。
+  - **Webhook 通知**（可选，`webhook` + 可选 `webhookType` / `webhookSecret` / `webhookAlways`）：仅在 `confirm` 生效且实际扫描后发送；dry-run 只校验参数不发送。默认仅在有新增开放端口、指纹或状态变化、证书 30 天内到期/已过期、EOL 或即将 EOL、范围缺口、高风险或紧急项时推送，`webhookAlways=true` 时每次扫描都推送（巡检日报）。`webhookType` 默认 `auto`，按域名识别企业微信（`qyapi.weixin.qq.com`）、钉钉（`oapi.dingtalk.com`）、飞书（`open.feishu.cn` / `open.larksuite.com`）机器人，其他地址发通用 JSON；内网或自建机器人可用 `webhookType` 显式指定格式。钉钉与飞书支持“加签”密钥（`webhookSecret`，只用于本地计算签名，不写入任何输出）；企业微信与通用 JSON 不支持加签。推送失败不影响扫描结果与退出码，错误记录在 `notification.error` 并在正文提示；返回字段 `notification = { attempted, sent, type, reasons, error }`，`reasons` 列出本次推送的原因；通用 JSON 新增 `scopeGaps` 字段。实际发送前建议先用测试群验证机器人关键词/加签设置。
+- `asset_inventory(path, output?, format?)`：从授权范围清单与巡检历史快照**导出资产清单**（`csv` 默认 / `json` / `md`），包含资产名称、目标、地址、端口、协议、HTTP 状态、服务指纹、TLS 证书主题与到期、状态、首次发现、最近发现时间。只读取本地文件并写一个导出文件，**不发起任何网络请求**。尚无巡检快照时导出登记资产并标记“未扫描”；公网未授权的范围缺口会以“未扫描（公网未授权）”行列入台账；授权过期仍可导出历史结果，但会给出提醒。CSV 带 UTF-8 BOM，并对以 `= + - @` 开头的单元格做防公式注入处理。
+- `asset_dashboard(path, output?)`：从授权范围清单与本地巡检历史快照生成**单文件离线趋势看板 HTML**（内联 SVG 图表、深色模式、打印友好、无任何外部资源，不发起任何网络请求）：开放端口走势、风险等级堆叠趋势（紧急/高/中/低）、最近一次变化、快照时间线（新增/关闭/变化、EOL、范围缺口、公网目标）、端口生命周期表（首次/最近发现、持续开放/最近新增/最近关闭、出现次数与指纹变化）；如最近一次巡检存在范围缺口或公网目标会显著提示。旧版本（v0.12 及更早）没有 `summary` 的快照会按端口结果兼容统计并标注“早期快照”。`output` 省略时写到授权清单同目录 `<清单名>-dashboard.html`；尚无巡检快照时会提示先执行巡检。至少有一次巡检快照后可用。
 
 版本说明：`^`、`~`、`=` 前缀会取下界精确版本查询；`>=`、`<`、`*`、`latest`、`workspace:` 等范围写法无法确定精确版本，会在结果里列为“跳过”。
 
@@ -91,41 +94,76 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
 }
 ```
 
-推荐流程：先不带 `confirm` 调用看 dry-run 计划 → 人工确认范围、端口与有效期 → 再用 `confirm: "<authorizationRef>"` 执行；可加 `output` 写出 Markdown 报告或 `.html` 巡检卡片，`history` 默认 `true` 会写入历史快照并对比上次结果。`ports` 省略时默认 `[80, 443, 22, 8080, 8443]`。
+推荐流程：先用 `node bin/vuln-hunter.mjs scope <清单>` 或 `asset_scan` 不带 `confirm` 的 dry-run 预检，确认目标分类（内网/公网/范围缺口）、端口与有效期 → 人工确认授权 → 再用 `confirm: "<authorizationRef>"` 执行；可加 `output` 写出 Markdown 报告或 `.html` 巡检卡片，`history` 默认 `true` 会写入历史快照与摘要并对比上次结果。`ports` 省略时默认 `[80, 443, 22, 8080, 8443]`。
 
-## 定时巡检与对比
+**公网目标与范围缺口**：`allowPublicTargets` 默认 `false`。清单里出现公网 IP（或域名解析到公网地址）但未获放行时，它**不会被扫描**，也不会让整份清单报错作废，而是：
 
-插件本身不常驻后台；定时巡检通过命令行脚本 `scripts/asset-watch.mjs` 执行（与 dsh 中的 `asset_scan` 共用同一套逻辑与历史快照）：
+1. 列入返回字段 `scopeGaps`（`reason: "public-not-authorized"`，`level: "high"`），正文、dry-run、Markdown「范围缺口」章节、HTML 卡片红色提示条、趋势看板顶部提示与 `asset_inventory` 台账都会显式标出；
+2. 作为 `category: "scope"` 的高风险项进入 `risks`，并触发 Webhook 推送；
+3. 其余已授权目标照常扫描，历史快照的 `summary.scopeGaps` 记录缺口数量，方便看板持续追踪。
 
-```bash
-node scripts/asset-watch.mjs examples/authorized-scope.local-demo.json \
-  --confirm DEMO-LOCAL-2026-001 \
-  --output ../asset-watch-report.md \
-  --fail-on-new
+确认授权范围确实覆盖该公网地址后，只需在该资产上显式放行（最小授权）并复扫：
+
+```json
+{
+  "assets": [
+    { "target": "10.0.0.5", "name": "内网应用", "ports": [80, 443] },
+    { "target": "149.0.0.28", "name": "边界主机", "ports": [16900], "allowPublic": true }
+  ]
+}
 ```
 
-- `--confirm` 必填，必须与清单中的 `authorizationRef` 完全一致才会发包；不带 `--confirm` 直接退出。
-- `--output` 写出报告：`.md` 为 Markdown，`.html` 为单文件 HTML 巡检卡片；`--no-history` 不写快照、不对比；`--fail-on-new` 发现新增开放端口时以退出码 2 结束（便于任务计划或监控捕获）；`--json` 输出结构化 JSON。
+放行后该目标会标记 `isPublic: true`，其上的已确认高危暴露服务（VNC/Redis/MongoDB/Docker API/Elasticsearch/Memcached）与旧 TLS 协议会从 `high` 上调为 `critical`（紧急），弱加密套件上调为 `high`，未确认的敏感端口由 `info` 上调为 `medium`。也可在清单级设置 `"allowPublicTargets": true` 放行全部公网目标（风险提示与资产级相同，但授权面更大，不推荐）。
+
+## 定时巡检、常驻与趋势看板
+
+插件在 dsh 内为按需调用工具；命令行脚本 `scripts/asset-watch.mjs` 与 `asset_scan` 共用同一套逻辑与历史快照，提供**一次性巡检、常驻循环、注册系统定时任务**三种运行方式（零依赖，Node.js 18+）：
+
+```bash
+# 1) 一次性巡检（可写报告/卡片 + 更新趋势看板）
+node scripts/asset-watch.mjs examples/authorized-scope.local-demo.json \
+  --confirm DEMO-LOCAL-2026-001 \
+  --output ../asset-scan-card-demo.html \
+  --dashboard --dashboard-output ../asset-dashboard-demo.html \
+  --fail-on-new
+
+# 2) 常驻循环：每 15 分钟巡检一次，Ctrl+C 停止；每轮重新读取授权清单（改范围/加 allowPublic 无需重启）
+node scripts/asset-watch.mjs <授权清单.json> --confirm <授权编号> --watch --every 15m --dashboard
+
+# 3) 注册系统定时任务（Windows 计划任务 / Linux crontab / macOS launchd），开机后由系统调度
+node scripts/asset-watch.mjs <授权清单.json> --confirm <授权编号> --install-task --every 15m --dashboard
+node scripts/asset-watch.mjs <授权清单.json> --task-status --task-name vuln-hunter-watch-<清单名>
+node scripts/asset-watch.mjs <授权清单.json> --uninstall-task --task-name vuln-hunter-watch-<清单名>
+node scripts/asset-watch.mjs <授权清单.json> --confirm <授权编号> --print-task --every 15m   # 只预览不注册
+```
+
+- `--confirm` 必填（预览/注册定时任务同样需要），必须与清单中的 `authorizationRef` 完全一致才会发包；不带 `--confirm` 直接退出。
+- `--output` 写出报告：`.md` 为 Markdown，`.html` 为单文件 HTML 巡检卡片；`--no-history` 不写快照、不对比；`--fail-on-new` 一次性运行发现新增开放端口时以退出码 2 结束；`--json` 输出结构化 JSON。
+- `--watch` / `--every <间隔>` / `--max-runs <N>`：`--every` 支持 `s/m/h/d` 单位（如 `30s`、`15m`、`1h`、`1d`，最小 `1s`，默认 `30m`）；`--max-runs` 用于限制轮数/调试。常驻模式启动前先做 dry-run 预检（清单/有效期/Webhook 参数有问题立即退出），运行中单轮失败只记录日志并在下一轮重试；`--json` 时每轮输出一行 JSON（控制日志走 stderr）。常驻正常停止退出码 0。
+- `--install-task` 按当前平台注册系统定时任务：Windows 使用 `schtasks`（`MINUTE`/`HOURLY`/`DAILY` 自动换算，`--task-time HH:MM` 仅在按天触发时使用）；Linux 写入当前用户 `crontab`；macOS 写入 `~/Library/LaunchAgents/` 并通过 `launchctl` 加载。默认任务名为 `vuln-hunter-watch-<清单名>`，可用 `--task-name` 自定义。任务命令默认附带 `--dashboard`（每次巡检后刷新趋势看板），不需要时加 `--no-dashboard`。注意：定时任务不继承当前终端的环境变量，Webhook 地址/密钥需通过 `--webhook` / `--webhook-secret` 传给脚本（会写入任务定义，请注意访问权限）；授权过期后任务每轮会失败一次并持续重试，更新清单有效期或删除任务即可。
+- 趋势看板：
+  - `--dashboard` 在每次巡检后生成/更新 `<清单名>-dashboard.html`（可用 `--dashboard-output` 指定路径）；dsh 内可用 `asset_dashboard(path, output?)` 工具，或 CLI `node bin/vuln-hunter.mjs dashboard <授权清单> [--output 看板.html]` 单独生成。
+  - 看板是**单文件离线 HTML**（内联 SVG 图表，无任何外部资源，支持深色模式与打印）：开放端口趋势折线图、风险等级（紧急/高/中/低）堆叠柱状趋势、最近一次变化（新增/关闭/指纹变化）、快照时间线（新增/关闭/变化、EOL、范围缺口、公网目标）、端口生命周期表（首次/最近发现、持续开放/最近新增/最近关闭、出现次数与指纹变化）；顶部对范围缺口与公网目标显著提示。
+  - 单次 HTML 巡检卡片与 Markdown 报告也会内嵌「巡检趋势」段落（最近 12 次摘要 + 迷你趋势图），不再只是孤立的一次性快照。
+  - 历史快照最多保留 30 次；v0.12 及更早版本只存了端口结果、没有 `summary`，看板会兼容统计端口数并标注“早期快照”。
 - Webhook 推送（可选）：
-  - `--webhook <URL>`：巡检完成后推送；默认只在有新增端口、指纹/状态变化、证书 30 天内到期、EOL 或高风险项时发送，`--webhook-always` 改为每次都发（巡检日报）。
+  - `--webhook <URL>`：巡检完成后推送；默认只在有新增端口、指纹/状态变化、证书 30 天内到期、EOL、范围缺口、高风险或紧急项时发送，`--webhook-always` 改为每次都发（巡检日报）。
   - `--webhook-type auto|wecom|dingtalk|feishu|generic`：默认 `auto` 按域名自动识别平台；内网/自建机器人可显式指定。
   - `--webhook-secret <密钥>`：钉钉或飞书机器人“加签”密钥（企业微信不支持，请勿传）。
-  - 企业微信发 `markdown` 消息；钉钉发带标题的 `markdown` 消息（支持加签）；飞书发 `interactive` 卡片（支持加签）；其他地址发通用 JSON（含 `event`、`authorizationRef`、`newPorts`、`changed`、`risks`、`eol`、`reasons`、`markdown` 等字段）。
+  - 企业微信发 `markdown` 消息；钉钉发带标题的 `markdown` 消息（支持加签）；飞书发 `interactive` 卡片（支持加签）；其他地址发通用 JSON（含 `event`、`authorizationRef`、`newPorts`、`changed`、`risks`、`eol`、`scopeGaps`、`reasons`、`markdown` 等字段）。
   - 示例：
     ```bash
     node scripts/asset-watch.mjs examples/authorized-scope.local-demo.json --confirm DEMO-LOCAL-2026-001 \
       --webhook "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<机器人 key>" --fail-on-new
     ```
-  - 钉钉/飞书机器人若启用了“自定义关键词”，请把关键词设为 `资产巡检` 或 `漏洞`；启用“加签”时用 `--webhook-secret`，或改用环境变量 `VULN_HUNTER_WEBHOOK_URL` / `VULN_HUNTER_WEBHOOK_SECRET` 传入（推荐，避免密钥出现在命令行历史或任务计划定义中）。推送失败不影响本轮巡检结果与退出码，失败原因写入输出的 `notification.error` 并在正文提示。
-- 退出码：`0` 正常（含无变化）、`1` 执行失败（如授权过期、参数错误）、`2` 有新增开放端口（仅 `--fail-on-new`）。
+  - 钉钉/飞书机器人若启用了“自定义关键词”，请把关键词设为 `资产巡检` 或 `漏洞`；启用“加签”时用 `--webhook-secret`，或改用环境变量 `VULN_HUNTER_WEBHOOK_URL` / `VULN_HUNTER_WEBHOOK_SECRET` 传入（推荐，避免密钥出现在命令行历史中；注册定时任务时会写入任务定义并打印提醒）。推送失败不影响本轮巡检结果与退出码，失败原因写入输出的 `notification.error` 并在正文提示。
+- 退出码：`0` 正常（含无变化、常驻正常停止）、`1` 执行失败（如授权过期、参数错误）、`2` 有新增开放端口（仅一次性运行且 `--fail-on-new`）。
 
-Windows 计划任务示例（每个工作日 09:00 巡检一次，日志追加到 `asset-watch.log`）。请先手动运行上面的命令确认输出正常，再按需注册：
+手工注册 Windows 计划任务的替代示例（工作日 09:00 巡检并追加日志，适合需要自定义重定向或执行时间时）：
 
 ```powershell
-schtasks /Create /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 09:00 /TN "VulnHunter-AssetWatch" /F /TR "cmd /c cd /d <插件目录的绝对路径> && node scripts\asset-watch.mjs <授权清单.json 的绝对路径> --confirm <授权编号> --output <报告路径>\asset-watch-report.md --fail-on-new >> <报告路径>\asset-watch.log 2>&1"
+schtasks /Create /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 09:00 /TN "VulnHunter-AssetWatch" /F /TR "cmd /c cd /d <插件目录的绝对路径> && node scripts\asset-watch.mjs <授权清单.json 的绝对路径> --confirm <授权编号> --output <报告路径>\asset-watch-report.md --dashboard --dashboard-output <报告路径>\asset-dashboard.html --fail-on-new >> <报告路径>\asset-watch.log 2>&1"
 ```
-
-把 `<插件目录的绝对路径>`、`<授权清单.json 的绝对路径>`、`<授权编号>`、`<报告路径>` 替换成你自己的值（例如报告路径 `C:\security-reports`）。
 
 查看任务：`schtasks /Query /TN "VulnHunter-AssetWatch" /V /FO LIST`；删除任务：`schtasks /Delete /TN "VulnHunter-AssetWatch" /F`。授权到期后定时任务会失败（退出码 1），需更新授权清单有效期或删除任务。
 
@@ -152,6 +190,8 @@ node bin/vuln-hunter.mjs lookup npm lodash 4.17.20 --format json
 node bin/vuln-hunter.mjs fix package.json                             # dry-run 修复方案
 node bin/vuln-hunter.mjs fix package.json --apply --install           # 确认后执行
 node bin/vuln-hunter.mjs inventory examples/authorized-scope.local-demo.json --format csv --output assets.csv
+node bin/vuln-hunter.mjs scope examples/authorized-scope.local-demo.json
+node bin/vuln-hunter.mjs dashboard examples/authorized-scope.local-demo.json --output asset-dashboard.html
 node bin/vuln-hunter.mjs selftest
 ```
 
@@ -161,8 +201,10 @@ node bin/vuln-hunter.mjs selftest
 - `report <清单>`：生成 Markdown 报告（默认写到清单同目录 `vuln-report-时间戳.md`，`--output` 指定路径，需以 `.md` 结尾），支持与 `scan` 相同的 `--fail-on` / `--ignore` / `--no-ignore`。
 - `lookup <生态> <包> <版本>`：单组件查询，`--format text|json`。
 - `fix <清单>`：默认 dry-run；`--apply` 才改写清单（先备份 `.bak-时间戳`）；`--install` 仅 npm 且需配合 `--apply`；`--json` 输出结构化结果。
-- `inventory <授权清单>`：导出资产台账（`csv` 默认 / `json` / `md`），不发起任何网络请求。
-- `selftest`：运行 22 项自检（额外参数原样透传给 `scripts/selftest.mjs`）。
+- `inventory <授权清单>`：导出资产台账（`csv` 默认 / `json` / `md`），不发起任何网络请求；公网未授权的范围缺口会标记为“未扫描（公网未授权）”。
+- `scope <授权清单>`：只做本地检查，列出可扫描目标与分类（内网/回环、公网已授权、域名）、公网未授权的范围缺口、计划连接数与有效期状态；`--json` 输出结构化结果。
+- `dashboard <授权清单>`：读取本地历史快照生成单文件离线趋势看板 HTML（`--output` 指定路径，默认 `<清单名>-dashboard.html`）；`--json` 输出结构化结果；不发起任何网络请求。
+- `selftest`：运行 25 项自检（额外参数原样透传给 `scripts/selftest.mjs`）。
 
 ### 门禁 `--fail-on` 与退出码
 
@@ -187,7 +229,7 @@ node bin/vuln-hunter.mjs selftest
 
 ### 在 GitHub Actions 里做依赖门禁
 
-本仓库的 `.github/workflows/ci.yml` 会自动运行 22 项自检和 CLI 冒烟测试（含 SARIF 生成与门禁退出码断言）；`.github/workflows/security.yml` 额外运行依赖门禁 + Semgrep + Gitleaks + Trivy 并把 SARIF 上传到 Code Scanning（见下节）。在自己的项目里接入示例（把本插件仓库放在 `tools/dsh-plugin-vuln-hunter` 子目录，或用 `npx`）：
+本仓库的 `.github/workflows/ci.yml` 会自动运行 25 项自检和 CLI 冒烟测试（含 SARIF 生成与门禁退出码断言）；`.github/workflows/security.yml` 额外运行依赖门禁 + Semgrep + Gitleaks + Trivy 并把 SARIF 上传到 Code Scanning（见下节）。在自己的项目里接入示例（把本插件仓库放在 `tools/dsh-plugin-vuln-hunter` 子目录，或用 `npx`）：
 
 ```yaml
 name: dependency-gate
@@ -230,8 +272,8 @@ jobs:
 node scripts/selftest.mjs
 ```
 
-共 22 项：6 个工具注册与调用、OSV/EPSS/KEV 真实查询、清单与 lockfile 扫描、报告、修复 dry-run/apply、授权扫描预检/拒绝越界/真实探测、快照对比、资产导出、指纹与 HTML 卡片、配置暴露面风险与 EOL 核对、独立 CLI 与 CI 门禁（SARIF / `--fail-on` / 忽略清单生效与过期恢复）、Webhook 通知（企业微信/钉钉加签/飞书卡片/通用 JSON/dry-run 不推送/失败降级）。
+共 25 项：7 个工具注册与调用、OSV/EPSS/KEV 真实查询、清单与 lockfile 扫描、报告、修复 dry-run/apply、授权扫描预检/拒绝越界/真实探测、快照对比、资产导出、指纹与 HTML 卡片、配置暴露面风险与 EOL 核对、独立 CLI 与 CI 门禁（SARIF / `--fail-on` / 忽略清单生效与过期恢复）、Webhook 通知（企业微信/钉钉加签/飞书卡片/通用 JSON/dry-run 不推送/失败降级）、范围缺口闭环与公网暴露风险上调（含 VNC 横幅识别）、趋势看板（多快照 SVG 图表/旧快照兼容/卡片内嵌趋势）、常驻巡检循环与系统定时任务预览（`--watch` / `--print-task` / CLI `scope` 与 `dashboard`）。
 
 ## 边界
 
-除本地查询外，`asset_scan` / `asset-watch.mjs` 配置了 `webhook` 时会向你指定的地址发送一条包含巡检摘要的 HTTP POST（仅在 `confirm` 生效并实际扫描后）；不会向未配置的第三方地址发送数据。只读取本地清单、只查询公开情报（OSV、EPSS、CISA KEV、endoflife.date）；除用户确认后的 `vuln_fix apply`（改写清单、可选 npm install）、`vuln_report` / `asset_scan`（写 .md / .html）、`asset_scan` 历史快照（写 `.vuln-hunter-history/*.json`）与 `asset_inventory`（写导出文件）外不改动任何文件。`asset_scan` 仅对授权范围清单内的目标做非侵入式连通性、响应头与指纹识别，且需要 `confirm` 与授权编号一致才会发包；不扫描范围外目标，不验证或利用漏洞，不发送攻击载荷，不发送认证或业务命令。未命中漏洞不代表绝对安全，开放端口也不代表存在漏洞，服务指纹版本可能被改写或与底层组件不一致；配置与暴露面风险基于协商到的 TLS 参数、证书、响应头与横幅自动判断，属于启发式提示，可能受反向代理或认证网关影响；TLS 旧协议检测只反映本次握手协商结果（若服务器仅支持被 OpenSSL 默认策略拒绝的旧协议可能无法完成握手，需人工用 `openssl s_client` 核实）；EOL 数据仅覆盖 endoflife.date 收录的产品，发行版回移补丁与厂商扩展支持需以实际支持策略为准。
+除本地查询外，`asset_scan` / `asset-watch.mjs` 配置了 `webhook` 时会向你指定的地址发送一条包含巡检摘要的 HTTP POST（仅在 `confirm` 生效并实际扫描后）；不会向未配置的第三方地址发送数据。只读取本地清单、只查询公开情报（OSV、EPSS、CISA KEV、endoflife.date）；除用户确认后的 `vuln_fix apply`（改写清单、可选 npm install）、`vuln_report` / `asset_scan`（写 .md / .html）、`asset_scan` 历史快照（写 `.vuln-hunter-history/*.json`）、`asset_inventory`（写导出文件）、`asset_dashboard`（写趋势看板 .html）以及 `asset-watch.mjs --install-task/--uninstall-task`（注册/删除当前用户的系统定时任务）外不改动任何文件或系统配置。`asset_scan` 仅对授权范围清单内的目标做非侵入式连通性、响应头与指纹识别，且需要 `confirm` 与授权编号一致才会发包；不扫描范围外目标，不验证或利用漏洞，不发送攻击载荷，不发送认证或业务命令。公网目标默认不扫描，只作为“范围缺口”提示；只有显式 `allowPublic` 放行后才会扫描并按暴露面上调风险等级；该上调是启发式排序，不改变“结果仅代表扫描时间点指纹”的事实，不能替代人工核实或渗透测试。未命中漏洞不代表绝对安全，开放端口也不代表存在漏洞，服务指纹版本可能被改写或与底层组件不一致；配置与暴露面风险基于协商到的 TLS 参数、证书、响应头与横幅自动判断，属于启发式提示，可能受反向代理或认证网关影响；TLS 旧协议检测只反映本次握手协商结果（若服务器仅支持被 OpenSSL 默认策略拒绝的旧协议可能无法完成握手，需人工用 `openssl s_client` 核实）；EOL 数据仅覆盖 endoflife.date 收录的产品，发行版回移补丁与厂商扩展支持需以实际支持策略为准；趋势看板与历史对比仅基于本地快照，最多保留 30 次，早期快照缺少摘要时只统计端口数。

@@ -13,8 +13,10 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
+  assetDashboardTool,
   assetInventoryTool,
   buildMarkdown,
+  parseScopeData,
   runScan,
   vulnFixTool,
   vulnLookupTool,
@@ -594,6 +596,117 @@ async function cmdInventory(rest) {
   return 0
 }
 
+async function cmdScope(rest) {
+  const { positional, opts } = parseOptions(rest, { value: [], bool: ['json', 'help'] })
+  if (opts.help) {
+    showHelp('scope')
+    return 0
+  }
+  const target = positional[0]
+  if (!target) throw new UsageError('缺少授权范围清单 JSON 路径（与 asset_scan 使用的相同）')
+  if (positional.length > 1) throw new UsageError(`多余的参数：${positional.slice(1).join(' ')}`)
+  const scopeAbs = resolve(target)
+  let raw
+  try {
+    raw = await readFile(scopeAbs, 'utf8')
+  } catch (error) {
+    throw new UsageError(`读取授权范围文件失败：${scopeAbs}（${error?.code ?? error?.message ?? error}）`)
+  }
+  let data
+  try {
+    data = JSON.parse(raw)
+  } catch (error) {
+    throw new UsageError(`授权范围文件不是合法 JSON：${error?.message ?? error}`)
+  }
+  const today = todayStamp()
+  const plan = parseScopeData(data, new Date(), { skipTimeCheck: true })
+  const expired = today > plan.validUntil
+  const notYetValid = today < plan.validFrom
+  const assets = plan.assets.map((asset) => ({
+    name: asset.name,
+    target: asset.target,
+    address: asset.address,
+    kind: asset.kind,
+    isPublic: asset.isPublic === true,
+    allowPublic: asset.allowPublic === true,
+    ports: asset.ports,
+  }))
+  if (opts.json) {
+    const payload = {
+      tool: 'vuln-hunter',
+      version: VERSION,
+      scope: plan.scope,
+      authorizedBy: plan.authorizedBy,
+      authorizationRef: plan.authorizationRef,
+      validFrom: plan.validFrom,
+      validUntil: plan.validUntil,
+      expired,
+      notYetValid,
+      plannedHosts: plan.plannedHosts,
+      plannedChecks: plan.plannedChecks,
+      assets,
+      scopeGaps: plan.scopeGaps,
+      warnings: plan.warnings,
+    }
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
+    return 0
+  }
+  const lines = ['授权范围检查（本地计算，未发送任何网络请求）：']
+  lines.push(`- 范围：${plan.scope}`)
+  lines.push(`- 授权人/授权部门：${plan.authorizedBy}`)
+  lines.push(`- 授权编号：${plan.authorizationRef}`)
+  lines.push(
+    `- 授权有效期：${plan.validFrom} ~ ${plan.validUntil}${expired ? '（已过期，扫描会被拒绝）' : notYetValid ? '（尚未生效）' : ''}`,
+  )
+  lines.push(`- 计划扫描 ${plan.plannedHosts} 个目标、${plan.plannedChecks} 次 TCP 连接`)
+  lines.push('')
+  lines.push('可扫描目标：')
+  if (assets.length === 0) lines.push('  （无）')
+  for (const asset of assets) {
+    const where = asset.address || `${asset.target}（域名，执行时解析）`
+    const kind = asset.kind === 'hostname' ? '域名（解析后判定公网/内网）' : asset.isPublic ? '公网（已授权，风险上调）' : '内网/回环'
+    lines.push(`  - ${asset.name}：${where} [${kind}] 端口 ${asset.ports.join(', ')}`)
+  }
+  lines.push('')
+  lines.push('范围缺口（未授权、不会扫描）：')
+  if (plan.scopeGaps.length === 0) {
+    lines.push('  （无）')
+  } else {
+    for (const gap of plan.scopeGaps) {
+      lines.push(`  - ${gap.name}：${gap.target} → ${gap.address}（${gap.reason === 'public-not-authorized' ? '公网地址未授权' : gap.reason}）`)
+    }
+    lines.push('  处理：确认授权范围覆盖这些公网地址后，在对应资产上设置 "allowPublic": true（或清单级 "allowPublicTargets": true）并重新巡检。')
+  }
+  if (plan.warnings.length > 0) {
+    lines.push('')
+    lines.push('注意：')
+    for (const warning of plan.warnings) lines.push(`  - ${warning}`)
+  }
+  process.stdout.write(`${lines.join('\n')}\n`)
+  return 0
+}
+
+async function cmdDashboard(rest) {
+  const { positional, opts } = parseOptions(rest, { value: ['output'], bool: ['json', 'help'] })
+  if (opts.help) {
+    showHelp('dashboard')
+    return 0
+  }
+  const target = positional[0]
+  if (!target) throw new UsageError('缺少授权范围清单 JSON 路径（与 asset_scan 使用的相同）')
+  if (positional.length > 1) throw new UsageError(`多余的参数：${positional.slice(1).join(' ')}`)
+  const args = { path: target }
+  if (opts.output) args.output = opts.output
+  const result = await assetDashboardTool.execute(args)
+  if (opts.json) {
+    const { text: _text, ...restValue } = result
+    process.stdout.write(`${JSON.stringify({ tool: 'vuln-hunter', version: VERSION, ...restValue }, null, 2)}\n`)
+  } else {
+    process.stdout.write(`${result.text}\n`)
+  }
+  return 0
+}
+
 function cmdSelftest(rest) {
   if (rest.includes('--help') || rest.includes('-h')) {
     showHelp('selftest')
@@ -617,7 +730,9 @@ function showHelp(command) {
     '  lookup <生态> <包> <版本> 查询单个组件已知漏洞（如 lookup npm lodash 4.17.20）',
     '  fix <清单>               漏洞修复：默认 dry-run；--apply 执行清单改写；--install 同时 npm install（仅 npm）',
     '  inventory <授权清单>     导出授权资产台账（csv 默认 / json / md），不发起任何网络请求',
-    '  selftest                 运行插件自检（20 项）',
+    '  scope <授权清单>         检查授权范围：目标分类（内网/公网/未授权缺口）与计划连接数，不发起任何网络请求',
+    '  dashboard <授权清单>     根据本地历史快照生成单文件离线趋势看板（HTML），不发起任何网络请求',
+    '  selftest                 运行插件自检（25 项）',
     '  version | --version      显示版本号',
     '  help [命令] | --help     显示帮助',
     '',
@@ -642,6 +757,8 @@ function showHelp(command) {
     '  node bin/vuln-hunter.mjs fix package.json --apply --install',
     '  node bin/vuln-hunter.mjs lookup npm lodash 4.17.20 --format json',
     '  node bin/vuln-hunter.mjs inventory examples/authorized-scope.local-demo.json --format md',
+    '  node bin/vuln-hunter.mjs scope examples/authorized-scope.local-demo.json',
+    '  node bin/vuln-hunter.mjs dashboard examples/authorized-scope.local-demo.json --output asset-dashboard.html',
   ].join('\n')
 
   if (!command) {
@@ -654,7 +771,9 @@ function showHelp(command) {
     lookup: 'lookup：查询单个组件指定版本的 OSV 漏洞并富化 EPSS / KEV，按 KEV > 严重度 > EPSS 排序。',
     fix: 'fix：默认 dry-run 只给修复计划；加 --apply 才修改清单（先备份 .bak-时间戳）；加 --install 在 npm 项目执行 npm install。',
     inventory: 'inventory：只读取授权清单和本地历史快照，导出资产台账（csv/json/md），不发起任何网络请求。',
-    selftest: 'selftest：运行 20 项自检（需要联网访问 OSV / EPSS / KEV / endoflife.date）。',
+    scope: 'scope：只读取授权清单，列出可扫描目标与分类（内网/公网已授权/域名）、公网未授权范围缺口及计划连接数，不发起任何网络请求。',
+    dashboard: 'dashboard：只读取授权清单与本地历史快照，生成单文件离线趋势看板 HTML（开放端口/风险等级趋势、快照时间线、端口生命周期），不发起任何网络请求。',
+    selftest: 'selftest：运行 25 项自检（需要联网访问 OSV / EPSS / KEV / endoflife.date）。',
   }[command]
   console.log(detail ? `${detail}\n\n运行 node bin/vuln-hunter.mjs --help 查看全部命令与选项。` : usage)
 }
@@ -687,6 +806,10 @@ async function main() {
       return cmdFix(rest)
     case 'inventory':
       return cmdInventory(rest)
+    case 'scope':
+      return cmdScope(rest)
+    case 'dashboard':
+      return cmdDashboard(rest)
     case 'selftest':
       return cmdSelftest(rest)
     default:

@@ -1432,7 +1432,7 @@ function disallowedReason(ip) {
   return '不是有效 IP 地址'
 }
 
-function isPublicIp(ip) {
+export function isPublicIp(ip) {
   const family = net.isIP(ip)
   if (family === 4) {
     const [a, b] = ip.split('.').map(Number)
@@ -1466,8 +1466,24 @@ function normalizeAssetPorts(input) {
   return ports.sort((a, b) => a - b)
 }
 
+/** 构造“公网目标未授权”的范围缺口记录（只做本地计算，不发起任何网络请求）。 */
+function publicScopeGap(name, target, address) {
+  return {
+    name,
+    target,
+    address,
+    reason: 'public-not-authorized',
+    level: 'high',
+    title: `范围缺口：公网地址 ${address} 未扫描`,
+    detail:
+      `目标 ${name}（${target}）为公网地址 ${address}，因授权清单未允许扫描公网目标而未扫描。` +
+      `若该地址确在公网，其上开放的所有端口（尤其是 VNC/RDP、数据库、缓存、Docker API 等远程管理或数据服务）应视为公网直接暴露（紧急）；` +
+      `请确认授权范围覆盖该地址后，在对应资产上设置 "allowPublic": true（或在清单级设置 "allowPublicTargets": true）并重新扫描。`,
+  }
+}
+
 /** 校验授权范围清单并展开目标（纯计算，不发起任何网络请求）。skipTimeCheck 仅用于只读的资产清单导出。 */
-function parseScopeData(data, now = new Date(), options = {}) {
+export function parseScopeData(data, now = new Date(), options = {}) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     throw new Error('授权范围文件必须是 JSON 对象')
   }
@@ -1498,6 +1514,7 @@ function parseScopeData(data, now = new Date(), options = {}) {
   if (rawAssets.length === 0) throw new Error('授权范围里的 assets 为空，没有可扫描目标')
 
   const assets = []
+  const scopeGaps = []
   const warnings = []
   let publicCount = 0
   let plannedHosts = 0
@@ -1509,6 +1526,8 @@ function parseScopeData(data, now = new Date(), options = {}) {
     const target = item.target.trim()
     const name = String(item.name ?? '').trim() || target
     const ports = normalizeAssetPorts(item.ports)
+    // 公网放行支持资产级 allowPublic（最小授权）与清单级 allowPublicTargets 两种方式
+    const assetAllowPublic = allowPublicTargets || item.allowPublic === true
     const entries = []
     if (target.includes('/')) {
       if (net.isIP(target.split('/')[0]) !== 4) throw new Error(`仅支持 IPv4 CIDR：${target}`)
@@ -1525,17 +1544,21 @@ function parseScopeData(data, now = new Date(), options = {}) {
         const blocked = disallowedReason(entry.address)
         if (blocked) throw new Error(`禁止扫描 ${entry.address}（${blocked}）`)
         if (isPublicIp(entry.address)) {
-          publicCount += 1
-          if (!allowPublicTargets) {
-            throw new Error(
-              `目标 ${entry.address} 属于公网地址；如已获授权，请在授权范围中设置 "allowPublicTargets": true`,
-            )
+          if (!assetAllowPublic) {
+            // 不再让单个公网目标拖垮整份清单或静默跳过：列入范围缺口，其余授权目标照常扫描
+            scopeGaps.push(publicScopeGap(name, target, entry.address))
+            continue
           }
+          publicCount += 1
+          plannedHosts += 1
+          plannedChecks += ports.length
+          assets.push({ name, target, address: entry.address, kind: entry.kind, ports, isPublic: true, allowPublic: true })
+          continue
         }
       }
       plannedHosts += 1
       plannedChecks += ports.length
-      assets.push({ name, target, address: entry.address, kind: entry.kind, ports })
+      assets.push({ name, target, address: entry.address, kind: entry.kind, ports, isPublic: false, allowPublic: assetAllowPublic })
     }
   }
   if (plannedHosts > ASSET_MAX_HOSTS) {
@@ -1545,7 +1568,18 @@ function parseScopeData(data, now = new Date(), options = {}) {
     throw new Error(`计划连接次数超限：${plannedChecks} 次，单次最多 ${ASSET_MAX_CHECKS} 次`)
   }
   if (publicCount > 0) {
-    warnings.push(`包含 ${publicCount} 个公网地址目标（已由 allowPublicTargets=true 放行），请确认授权范围覆盖它们`)
+    warnings.push(
+      `包含 ${publicCount} 个公网地址目标（已授权扫描）：公网直接暴露的服务/旧 TLS 等风险等级将上调（最高为紧急），请确认授权范围覆盖它们`,
+    )
+  }
+  if (scopeGaps.length > 0) {
+    const preview = scopeGaps
+      .slice(0, 4)
+      .map((gap) => `${gap.address || gap.target}`)
+      .join('、')
+    warnings.push(
+      `范围缺口：${scopeGaps.length} 个公网地址目标未授权未扫描（${preview}${scopeGaps.length > 4 ? ' 等' : ''}）；确认授权后在该资产上设置 "allowPublic": true 或清单级 "allowPublicTargets": true 并重新扫描`,
+    )
   }
   return {
     scope,
@@ -1555,6 +1589,7 @@ function parseScopeData(data, now = new Date(), options = {}) {
     validUntil,
     allowPublicTargets,
     assets,
+    scopeGaps,
     warnings,
     plannedHosts,
     plannedChecks,
@@ -2307,8 +2342,8 @@ async function checkAssetEol(results, outerSignal) {
   return { checks, unsupported }
 }
 
-const RISK_LEVEL_RANK = { high: 3, medium: 2, low: 1, info: 0 }
-const RISK_LEVEL_LABEL = { high: '高', medium: '中', low: '低', info: '提示' }
+const RISK_LEVEL_RANK = { critical: 4, high: 3, medium: 2, low: 1, info: 0 }
+const RISK_LEVEL_LABEL = { critical: '紧急', high: '高', medium: '中', low: '低', info: '提示' }
 const RISK_CATEGORY_LABEL = {
   tls: 'TLS 配置',
   cert: '证书',
@@ -2316,12 +2351,15 @@ const RISK_CATEGORY_LABEL = {
   service: '服务暴露',
   port: '敏感端口',
   eol: '生命周期',
+  scope: '范围缺口',
 }
 const WEAK_TLS_PROTOCOLS = new Set(['SSLv2', 'SSLv3', 'TLSv1', 'TLSv1.1'])
 const WEAK_CIPHER_RE = /(RC4|3DES|(^|[-_])DES([-_]|$)|DES40|EXPORT|NULL|(^|[-_])MD5([-_]|$)|ANON|ADH|AECDH)/i
 
 // 常见敏感/高危服务默认端口（仅用于提示；是否为该服务仍以响应头/横幅为准）
 const SENSITIVE_SERVICE_PORTS = {
+  23: 'Telnet',
+  445: 'SMB 文件共享',
   1433: 'SQL Server',
   1521: 'Oracle 数据库',
   2181: 'ZooKeeper',
@@ -2333,6 +2371,7 @@ const SENSITIVE_SERVICE_PORTS = {
   5432: 'PostgreSQL',
   5601: 'Kibana',
   5900: 'VNC 远程桌面',
+  5901: 'VNC 远程桌面',
   5984: 'CouchDB',
   6379: 'Redis',
   9200: 'Elasticsearch',
@@ -2353,6 +2392,15 @@ function detectExposedService(entry) {
   const banner = String(entry.banner || '')
   const port = Number(entry.port)
   const plain = entry.protocol !== 'https'
+  // VNC 服务在 TCP 连接建立后会主动发送 RFB 协议握手横幅，与端口号无关（例如 16900 等自定义端口）
+  if (/^RFB \d{3}\.\d{3}/i.test(banner.trim())) {
+    return {
+      service: 'VNC 远程桌面',
+      level: 'high',
+      detail:
+        '收到 RFB（VNC）协议握手横幅（未做任何口令尝试）。VNC 若暴露在公网或缺乏访问控制，容易被暴力破解或绕过认证；建议仅允许内网/跳板机访问、启用强口令并走加密隧道（SSH/VPN），或关闭该端口。',
+    }
+  }
   if (/X-Elastic-Product:\s*Elasticsearch/i.test(http) || /\bElasticsearch\b/i.test(http)) {
     return {
       service: 'Elasticsearch',
@@ -2397,25 +2445,30 @@ function detectExposedService(entry) {
   return null
 }
 
-/** 汇总单个开放端口的配置与暴露面风险。 */
-function collectPortRisks(item, port) {
+/** 汇总单个开放端口的配置与暴露面风险。公网目标会按暴露面政策上调等级（见 README）。 */
+export function collectPortRisks(item, port) {
   const risks = []
   const base = { name: item.name, address: item.address, port: port.port }
+  const isPublic = item?.isPublic === true
   const add = (category, level, title, detail) => risks.push({ ...base, category, level, title, detail })
   if (port.tlsProtocol && WEAK_TLS_PROTOCOLS.has(port.tlsProtocol)) {
     add(
       'tls',
-      'high',
-      `TLS 协议版本过旧（${port.tlsProtocol}）`,
-      `本次握手协商出的 TLS 协议为 ${port.tlsProtocol}，属于已被淘汰的协议版本，建议禁用 TLS 1.0/1.1，仅保留 TLS 1.2 及以上。`,
+      isPublic ? 'critical' : 'high',
+      `TLS 协议版本过旧（${port.tlsProtocol}${isPublic ? '，公网' : ''}）`,
+      `本次握手协商出的 TLS 协议为 ${port.tlsProtocol}，属于已被淘汰的协议版本，建议禁用 TLS 1.0/1.1，仅保留 TLS 1.2 及以上。${
+        isPublic ? '该目标位于公网地址，旧协议可被互联网直接利用，风险等级上调为紧急。' : ''
+      }`,
     )
   }
   if (port.tlsCipher && isWeakCipherSuite(port.tlsCipher)) {
     add(
       'tls',
-      'medium',
-      `TLS 弱加密套件（${port.tlsCipher}）`,
-      `本次握手协商出的加密套件为 ${port.tlsCipher}，属于弱套件，建议在服务器配置中禁用 RC4/3DES/DES/EXPORT/NULL/MD5 等套件。`,
+      isPublic ? 'high' : 'medium',
+      `TLS 弱加密套件（${port.tlsCipher}${isPublic ? '，公网' : ''}）`,
+      `本次握手协商出的加密套件为 ${port.tlsCipher}，属于弱套件，建议在服务器配置中禁用 RC4/3DES/DES/EXPORT/NULL/MD5 等套件。${
+        isPublic ? '该目标位于公网地址，风险等级上调为高。' : ''
+      }`,
     )
   }
   if (port.tlsValidTo) {
@@ -2451,16 +2504,36 @@ function collectPortRisks(item, port) {
   }
   const exposed = detectExposedService(port)
   if (exposed) {
-    add('service', exposed.level, `疑似 ${exposed.service} 暴露`, exposed.detail)
+    add(
+      'service',
+      isPublic ? 'critical' : exposed.level,
+      `疑似 ${exposed.service} 暴露${isPublic ? '（公网）' : ''}`,
+      `${exposed.detail}${isPublic ? ' 该目标位于公网地址，服务可被互联网直接访问，风险等级上调为紧急。' : ''}`,
+    )
   } else if (SENSITIVE_SERVICE_PORTS[port.port]) {
     add(
       'port',
-      'info',
-      `敏感端口开放（常用作 ${SENSITIVE_SERVICE_PORTS[port.port]}）`,
-      `端口 ${port.port} 是 ${SENSITIVE_SERVICE_PORTS[port.port]} 的常用端口，本次未能从响应头/横幅确认服务，请人工核实该端口用途与访问控制。`,
+      isPublic ? 'medium' : 'info',
+      `敏感端口开放（常用作 ${SENSITIVE_SERVICE_PORTS[port.port]}）${isPublic ? '（公网）' : ''}`,
+      `端口 ${port.port} 是 ${SENSITIVE_SERVICE_PORTS[port.port]} 的常用端口，本次未能从响应头/横幅确认服务，请人工核实该端口用途与访问控制。${
+        isPublic ? ' 该目标位于公网地址，互联网可直接访问该端口，风险等级上调为中，请尽快确认服务类型并限制来源。' : ''
+      }`,
     )
   }
   return risks
+}
+
+/** 把未授权/未扫描的公网目标（范围缺口）也汇总进风险列表，确保绝不被忽略。 */
+function gapRisks(scopeGaps) {
+  return (Array.isArray(scopeGaps) ? scopeGaps : []).map((gap) => ({
+    name: gap.name,
+    address: gap.address,
+    port: 0,
+    category: 'scope',
+    level: gap.level === 'critical' ? 'critical' : 'high',
+    title: gap.title,
+    detail: gap.detail,
+  }))
 }
 
 function eolRisks(eolChecks) {
@@ -2513,19 +2586,30 @@ function sortRisks(risks) {
 function summarizeRisks(risks) {
   const list = Array.isArray(risks) ? risks : []
   if (list.length === 0) return '配置与暴露面风险：未发现明显问题。'
-  const counts = { high: 0, medium: 0, low: 0, info: 0 }
+  const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 }
   for (const risk of list) counts[risk.level] = (counts[risk.level] ?? 0) + 1
   const parts = []
+  if (counts.critical > 0) parts.push(`紧急 ${counts.critical} 项`)
   for (const level of ['high', 'medium', 'low']) {
     if (counts[level] > 0) parts.push(`${RISK_LEVEL_LABEL[level]}风险 ${counts[level]} 项`)
   }
   if (counts.info > 0) parts.push(`提示 ${counts.info} 项`)
   const top = list
-    .filter((risk) => risk.level === 'high' || risk.level === 'medium')
+    .filter((risk) => risk.level === 'critical' || risk.level === 'high' || risk.level === 'medium')
     .slice(0, 5)
-    .map((risk) => `${risk.title}（${risk.address}:${risk.port}）`)
+    .map((risk) => `${risk.title}（${risk.address}${risk.port ? `:${risk.port}` : ''}）`)
     .join('；')
   return `配置与暴露面风险：共 ${list.length} 项（${parts.join('、')}）${top ? `，优先关注：${top}` : ''}。`
+}
+
+function summarizeScopeGaps(scopeGaps) {
+  const gaps = Array.isArray(scopeGaps) ? scopeGaps : []
+  if (gaps.length === 0) return ''
+  const shown = gaps
+    .slice(0, 5)
+    .map((gap) => `${gap.name}（${gap.target}）→ ${gap.address}${gap.reason === 'public-not-authorized' ? '，公网未授权' : ''}`)
+    .join('；')
+  return `范围缺口（未扫描）${gaps.length} 个：${shown}${gaps.length > 5 ? ` 等 ${gaps.length} 个` : ''}。`
 }
 
 function summarizeEol(eolChecks, eolUnsupported) {
@@ -2569,8 +2653,14 @@ function describePortEntry(entry) {
   return parts.join('，')
 }
 
-function buildAssetMarkdown(result) {
+function publicReasonLabel(reason) {
+  if (reason === 'public-not-authorized') return '公网地址未授权'
+  return reason || '未扫描'
+}
+
+function buildAssetMarkdown(result, trend = []) {
   const lines = []
+  const scopeGaps = Array.isArray(result.scopeGaps) ? result.scopeGaps : []
   lines.push('# 授权资产扫描报告', '')
   lines.push(`- 授权范围：${result.scope}`)
   lines.push(`- 授权人/授权部门：${result.authorizedBy}`)
@@ -2580,17 +2670,33 @@ function buildAssetMarkdown(result) {
   lines.push(
     `- 扫描规模：${result.plannedHosts} 个目标，计划 ${result.plannedChecks} 次连接，实际执行 ${result.executedChecks} 次`,
   )
+  if (scopeGaps.length > 0) lines.push(`- 范围缺口：${scopeGaps.length} 个目标未扫描（见下方“范围缺口”章节）`)
   if (result.historyPath) lines.push(`- 巡检历史快照：\`${result.historyPath}\``)
   lines.push('')
+  if (scopeGaps.length > 0) {
+    lines.push('## 范围缺口（未扫描目标）', '')
+    lines.push('> 以下目标登记在授权范围内，但因公网地址未获授权而没有扫描；若它们实际对公网开放，风险等级可能是紧急。', '')
+    lines.push('| 目标 | 目标地址 | 解析/登记地址 | 原因 | 说明与处理建议 |')
+    lines.push('| --- | --- | --- | --- | --- |')
+    for (const gap of scopeGaps) {
+      lines.push(
+        `| ${mdCell(gap.name, 40)} | \`${gap.target}\` | \`${gap.address}\` | ${publicReasonLabel(gap.reason)} | ${mdCell(
+          gap.detail,
+          260,
+        )} |`,
+      )
+    }
+    lines.push('')
+  }
   lines.push('## 开放端口总览', '')
   if (result.results.every((item) => item.ports.length === 0)) {
     lines.push('未发现开放端口。', '')
   } else {
-    lines.push('| 目标 | 地址 | 检查端口数 | 开放端口 |')
-    lines.push('| --- | --- | --- | --- |')
+    lines.push('| 目标 | 地址 | 公网地址 | 检查端口数 | 开放端口 |')
+    lines.push('| --- | --- | --- | --- | --- |')
     for (const item of result.results) {
       lines.push(
-        `| ${mdCell(item.name, 40)} | \`${item.address}\` | ${item.checkedPorts} | ${
+        `| ${mdCell(item.name, 40)} | \`${item.address}\` | ${item.isPublic ? '是' : '否'} | ${item.checkedPorts} | ${
           item.ports.map((port) => port.port).join(', ') || '—'
         } |`,
       )
@@ -2670,6 +2776,26 @@ function buildAssetMarkdown(result) {
     }
   } else {
     lines.push('未启用历史快照，本次未做对比。', '')
+  }
+  if (Array.isArray(trend) && trend.length > 0) {
+    const recent = trend.slice(-12)
+    lines.push('## 巡检趋势', '')
+    lines.push('| 巡检时间 | 开放端口 | 新增/关闭/变化 | 紧急/高/中/低 | EOL 问题 | 范围缺口 |')
+    lines.push('| --- | --- | --- | --- | --- | --- |')
+    for (const point of recent) {
+      const s = point.summary || {}
+      const r = s.risks || {}
+      lines.push(
+        `| ${mdCell(formatLocalTime(point.finishedAt), 24)} | ${s.openPorts ?? 0} | ${s.added ?? 0} / ${s.removed ?? 0} / ${
+          s.changed ?? 0
+        } | ${r.critical ?? 0} / ${r.high ?? 0} / ${r.medium ?? 0} / ${r.low ?? 0} | ${s.eolIssues ?? 0} | ${
+          s.scopeGaps ?? 0
+        } |`,
+      )
+    }
+    lines.push('')
+    lines.push(`> 最近 ${recent.length} 次巡检趋势（共 ${trend.length} 次快照，最多保留 30 次）。完整趋势图与端口生命周期可用 \`asset_dashboard\` 工具或 \`vuln-hunter dashboard\` 生成。`)
+    lines.push('')
   }
   lines.push('## 配置与暴露面风险', '')
   const risks = Array.isArray(result.risks) ? result.risks : []
@@ -2811,7 +2937,7 @@ function formatLocalTime(value) {
 }
 
 /** 把一次授权扫描结果渲染成单文件、可离线打开的 HTML 巡检卡片（无外部资源、支持深色模式与打印）。 */
-function buildAssetHtml(result) {
+function buildAssetHtml(result, trend = []) {
   const esc = escapeHtml
   const checks = Array.isArray(result.fingerprintChecks) ? result.fingerprintChecks : []
   const unmapped = Array.isArray(result.fingerprintUnmapped) ? result.fingerprintUnmapped : []
@@ -2828,7 +2954,11 @@ function buildAssetHtml(result) {
   const eolUnsupported = Array.isArray(result.eolUnsupported) ? result.eolUnsupported : []
   const highRiskCount = risks.filter((risk) => risk.level === 'high').length
   const midRiskCount = risks.filter((risk) => risk.level === 'medium').length
+  const criticalRiskCount = risks.filter((risk) => risk.level === 'critical').length
   const eolIssueCount = eolChecks.filter((check) => check.status === 'eol' || check.status === 'eol-soon').length
+  const scopeGaps = Array.isArray(result.scopeGaps) ? result.scopeGaps : []
+  const publicTargets = result.results.filter((item) => item.isPublic === true)
+  const trendPoints = Array.isArray(trend) ? trend : []
 
   const out = []
   out.push('<!DOCTYPE html>')
@@ -2895,6 +3025,15 @@ function buildAssetHtml(result) {
   out.push('.risk-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}')
   out.push('.risk-list li{padding:9px 11px;border-radius:10px;background:var(--soft);border-left:3px solid var(--line);word-break:break-word}')
   out.push('.risk-list li.high{border-left-color:var(--bad)}.risk-list li.medium{border-left-color:var(--warn)}.risk-list li.low{border-left-color:var(--muted)}')
+  out.push('.risk-list li.critical{border-left-color:var(--bad);border-left-width:4px}')
+  out.push('.risk-list li.critical .fp-title{font-weight:700}')
+  out.push('.gap-banner{background:var(--bad-bg);border:1px solid var(--bad);border-radius:12px;padding:12px 15px;margin:14px 0 6px}')
+  out.push('.gap-banner .gap-title{color:var(--bad);font-weight:650;margin-bottom:4px}')
+  out.push('.gap-banner ul{margin:6px 0 0;padding-left:18px;font-size:12.5px;word-break:break-word}')
+  out.push('.gap-banner li{margin:4px 0}')
+  out.push('.trend-svg{width:100%;height:auto;display:block;margin-top:4px}')
+  out.push('.trend-legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;color:var(--muted);margin-top:6px}')
+  out.push('.trend-legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}')
   out.push('.risk-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin-bottom:2px}')
   out.push('.risk-head .fp-title{font-size:13.5px}')
   out.push('.risk-detail{color:var(--muted);font-size:12.5px}')
@@ -2914,8 +3053,24 @@ function buildAssetHtml(result) {
   out.push(`<span class="badge">授权人 ${esc(result.authorizedBy)}</span>`)
   out.push(`<span class="badge">有效期 ${esc(result.validFrom)} ~ ${esc(result.validUntil)}</span>`)
   out.push(`<span class="badge">扫描 ${esc(formatLocalTime(result.startedAt))} ~ ${esc(formatLocalTime(result.finishedAt))}</span>`)
+  if (publicTargets.length > 0) out.push(`<span class="badge bad">含公网目标 ${publicTargets.length} 个</span>`)
+  if (scopeGaps.length > 0) out.push(`<span class="badge kev">范围缺口 ${scopeGaps.length} 个未扫描</span>`)
   out.push('</div>')
   out.push('</header>')
+
+  if (scopeGaps.length > 0) {
+    out.push('<div class="gap-banner">')
+    out.push(`<div class="gap-title">范围缺口：${scopeGaps.length} 个公网地址目标未授权、未扫描</div>`)
+    out.push('<div>以下目标登记在授权范围内，但因公网地址未获授权而被跳过。若它们实际对公网开放，其上的开放端口（尤其是 VNC/RDP、数据库、缓存、Docker API 等服务）应视为紧急暴露。请确认授权后在该资产设置 <span class="mono">"allowPublic": true</span>（或清单级 <span class="mono">"allowPublicTargets": true</span>）并重新扫描。</div>')
+    out.push('<ul>')
+    for (const gap of scopeGaps) {
+      out.push(
+        `<li><b>${esc(gap.name)}</b> · <span class="mono">${esc(gap.target)} → ${esc(gap.address)}</span> · ${esc(publicReasonLabel(gap.reason))}</li>`,
+      )
+    }
+    out.push('</ul>')
+    out.push('</div>')
+  }
 
   const statCards = [
     ['扫描目标', String(result.plannedHosts), ''],
@@ -2926,12 +3081,17 @@ function buildAssetHtml(result) {
     ['指纹或状态变化', String(changed.length), changed.length > 0 ? 'warn' : ''],
     ['指纹命中漏洞', String(vulnTotal), vulnTotal > 0 ? 'bad' : ''],
     ['KEV 已利用', String(kevTotal), kevTotal > 0 ? 'bad' : ''],
-    ['暴露面风险（高/中）', `${highRiskCount} / ${midRiskCount}`, highRiskCount > 0 ? 'bad' : midRiskCount > 0 ? 'warn' : ''],
+    [
+      '暴露面风险（紧急/高/中）',
+      `${criticalRiskCount} / ${highRiskCount} / ${midRiskCount}`,
+      criticalRiskCount > 0 || highRiskCount > 0 ? 'bad' : midRiskCount > 0 ? 'warn' : '',
+    ],
     [
       'EOL 风险',
       String(eolIssueCount),
       eolChecks.some((check) => check.status === 'eol') ? 'bad' : eolIssueCount > 0 ? 'warn' : '',
     ],
+    ['范围缺口（未扫描）', String(scopeGaps.length), scopeGaps.length > 0 ? 'bad' : ''],
   ]
   out.push('<section class="stats">')
   for (const [label, num, cls] of statCards) {
@@ -2950,6 +3110,7 @@ function buildAssetHtml(result) {
     out.push(`<span class="mono addr">${esc(item.address)}${item.target && item.target !== item.address ? `（${esc(item.target)}）` : ''}</span>`)
     out.push(`<span class="badge">检查 ${esc(item.checkedPorts)} 个端口</span>`)
     out.push(`<span class="badge ${item.ports.length > 0 ? 'ok' : ''}">开放 ${item.ports.length}</span>`)
+    if (item.isPublic === true) out.push('<span class="badge kev">公网地址</span>')
     out.push('</div>')
     if (item.ports.length === 0) {
       out.push('<p class="empty">该目标未发现开放端口。</p>')
@@ -3017,20 +3178,45 @@ function buildAssetHtml(result) {
   }
   out.push('</div>')
 
-  out.push(`<h2>配置与暴露面风险 <span class="count">共 ${risks.length} 项，高风险 ${highRiskCount} 项、中风险 ${midRiskCount} 项</span></h2>`)
+  if (trendPoints.length > 0) {
+    const recent = trendPoints.slice(-12)
+    out.push(`<h2>巡检趋势 <span class="count">最近 ${recent.length} 次（共 ${trendPoints.length} 次快照）</span></h2>`)
+    out.push('<div class="card">')
+    out.push(buildTrendMiniSvg(recent))
+    out.push('<table class="vulns"><thead><tr><th>巡检时间</th><th>开放端口</th><th>新增/关闭/变化</th><th>紧急/高/中/低</th><th>EOL 问题</th><th>范围缺口</th></tr></thead><tbody>')
+    for (const point of recent) {
+      const s = point.summary || {}
+      const r = s.risks || {}
+      out.push('<tr>')
+      out.push(`<td class="mono">${esc(formatLocalTime(point.finishedAt))}</td>`)
+      out.push(`<td>${esc(s.openPorts ?? 0)}</td>`)
+      out.push(`<td>${esc(s.added ?? 0)} / ${esc(s.removed ?? 0)} / ${esc(s.changed ?? 0)}</td>`)
+      out.push(`<td>${esc(r.critical ?? 0)} / ${esc(r.high ?? 0)} / ${esc(r.medium ?? 0)} / ${esc(r.low ?? 0)}</td>`)
+      out.push(`<td>${esc(s.eolIssues ?? 0)}</td>`)
+      out.push(`<td>${esc(s.scopeGaps ?? 0)}</td>`)
+      out.push('</tr>')
+    }
+    out.push('</tbody></table>')
+    out.push('<p class="more">完整趋势图、风险走势与端口生命周期可用 asset_dashboard 工具或 vuln-hunter dashboard 命令生成。</p>')
+    out.push('</div>')
+  }
+
+  out.push(`<h2>配置与暴露面风险 <span class="count">共 ${risks.length} 项，紧急 ${criticalRiskCount} 项、高风险 ${highRiskCount} 项、中风险 ${midRiskCount} 项</span></h2>`)
   if (risks.length === 0) {
     out.push('<div class="card"><p class="empty">未发现明显的配置与暴露面风险。</p></div>')
   } else {
     out.push('<div class="card"><ul class="risk-list">')
     for (const risk of risks) {
-      const level = ['high', 'medium', 'low', 'info'].includes(risk.level) ? risk.level : 'info'
-      const badgeClass = level === 'high' ? 'bad' : level === 'medium' ? 'warn' : ''
+      const level = ['critical', 'high', 'medium', 'low', 'info'].includes(risk.level) ? risk.level : 'info'
+      const badgeClass = level === 'critical' ? 'kev' : level === 'high' ? 'bad' : level === 'medium' ? 'warn' : ''
       out.push(`<li class="${level}">`)
       out.push('<div class="risk-head">')
       out.push(`<span class="badge ${badgeClass}">${esc(RISK_LEVEL_LABEL[level] || level)}</span>`)
       out.push(`<span class="badge">${esc(RISK_CATEGORY_LABEL[risk.category] || risk.category)}</span>`)
       out.push(`<span class="fp-title">${esc(risk.title)}</span>`)
-      out.push(`<span class="mono addr">${esc(risk.name)} · ${esc(risk.address)}:${esc(risk.port)}</span>`)
+      out.push(
+        `<span class="mono addr">${esc(risk.name)} · ${esc(risk.address)}${risk.port ? `:${esc(risk.port)}` : ''}</span>`,
+      )
       out.push('</div>')
       out.push(`<div class="risk-detail">${esc(risk.detail)}</div>`)
       out.push('</li>')
@@ -3146,7 +3332,547 @@ function buildAssetHtml(result) {
   out.push('<li>指纹版本来自 HTTP Server、X-Powered-By 或服务横幅，可能被改写、缺失或与底层组件不一致；OSV 以开源包生态为单位，只核对映射表中的产品；命中不等于可被利用，未命中不等于安全。</li>')
   out.push('<li>配置与暴露面风险基于本次协商到的 TLS 参数、证书信息、HTTP 响应头与横幅自动判断，属于启发式提示，可能受反向代理、自定义配置或认证网关影响，请结合人工核实。</li>')
   out.push('<li>生命周期（EOL）数据来自公开接口 endoflife.date，仅覆盖其收录的产品；发行版回移补丁、厂商扩展支持等情况需以实际支持策略为准，EOL 判断不等于存在可直接利用漏洞。</li>')
+  out.push('<li>公网目标（授权清单中 allowPublic / allowPublicTargets 放行）上的暴露服务与旧 TLS 协议等风险会按暴露面上调等级（最高为紧急）；公网未授权的目标不会扫描，而是列为“范围缺口”并在风险列表与看板中持续提示。</li>')
   out.push('<li>历史快照保存在授权清单同目录的 .vuln-hunter-history/ 下，仅用于同一份授权清单的巡检对比，最多保留 30 次。</li>')
+  out.push('</ul>')
+  out.push('</footer>')
+  out.push('</div>')
+  out.push('</body>')
+  out.push('</html>')
+  out.push('')
+  return out.join('\n')
+}
+
+// ---------- 快照摘要、趋势图与资产趋势看板 ----------
+
+function emptyRiskCounts() {
+  return { critical: 0, high: 0, medium: 0, low: 0, info: 0 }
+}
+
+function countRiskLevels(risks) {
+  const counts = emptyRiskCounts()
+  for (const risk of Array.isArray(risks) ? risks : []) {
+    if (risk && Object.prototype.hasOwnProperty.call(counts, risk.level)) counts[risk.level] += 1
+  }
+  return counts
+}
+
+/** 把历史快照统一成 { finishedAt, summary } 趋势点；兼容 v0.12 及更早没有 summary 的快照。 */
+function normalizeSnapshotSummary(snapshot) {
+  const raw = snapshot?.summary
+  if (raw && typeof raw === 'object') {
+    const risks = raw.risks || {}
+    return {
+      finishedAt: String(snapshot?.finishedAt ?? ''),
+      summary: {
+        openPorts: Number(raw.openPorts) || 0,
+        publicTargets: Number(raw.publicTargets) || 0,
+        risks: {
+          critical: Number(risks.critical) || 0,
+          high: Number(risks.high) || 0,
+          medium: Number(risks.medium) || 0,
+          low: Number(risks.low) || 0,
+          info: Number(risks.info) || 0,
+        },
+        eolIssues: Number(raw.eolIssues) || 0,
+        scopeGaps: Number(raw.scopeGaps) || 0,
+        added: Number(raw.added) || 0,
+        removed: Number(raw.removed) || 0,
+        changed: Number(raw.changed) || 0,
+        targets: Number(raw.targets) || 0,
+        executedChecks: Number(raw.executedChecks) || 0,
+        partial: raw.partial === true,
+      },
+    }
+  }
+  const results = Array.isArray(snapshot?.results) ? snapshot.results : []
+  let openPorts = 0
+  let publicTargets = 0
+  for (const item of results) {
+    openPorts += Array.isArray(item?.ports) ? item.ports.length : 0
+    if (item?.isPublic === true) publicTargets += 1
+  }
+  return {
+    finishedAt: String(snapshot?.finishedAt ?? ''),
+    summary: {
+      openPorts,
+      publicTargets,
+      risks: emptyRiskCounts(),
+      eolIssues: 0,
+      scopeGaps: 0,
+      added: 0,
+      removed: 0,
+      changed: 0,
+      targets: results.length,
+      executedChecks: 0,
+      partial: true,
+    },
+  }
+}
+
+function buildSnapshotSummary({ openPorts, results, risks, eolChecks, scopeGaps, diff, executedChecks }) {
+  return {
+    openPorts,
+    publicTargets: results.filter((item) => item.isPublic === true).length,
+    risks: countRiskLevels(risks),
+    eolIssues: eolChecks.filter((check) => check.status === 'eol' || check.status === 'eol-soon').length,
+    scopeGaps: scopeGaps.length,
+    added: diff?.added?.length ?? 0,
+    removed: diff?.removed?.length ?? 0,
+    changed: diff?.changed?.length ?? 0,
+    targets: results.length,
+    executedChecks,
+    partial: false,
+  }
+}
+
+function shortTimeLabel(value) {
+  const full = formatLocalTime(value)
+  return full.length >= 16 ? full.slice(5, 16) : full
+}
+
+function svgLineChart(points, { getValue, getLabel, color = 'var(--c-open)', height = 180, width = 960, unit = '' }) {
+  const n = points.length
+  if (n === 0) return ''
+  const padL = 42
+  const padR = 18
+  const padT = 14
+  const padB = 28
+  const plotW = width - padL - padR
+  const plotH = height - padT - padB
+  const values = points.map((p) => Number(getValue(p)) || 0)
+  const yMax = Math.max(4, Math.ceil(Math.max(...values) / 4) * 4)
+  const x = (i) => (n === 1 ? padL + plotW / 2 : padL + (plotW * i) / (n - 1))
+  const y = (v) => padT + plotH * (1 - v / yMax)
+  const parts = []
+  parts.push(`<svg class="trend-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="趋势图">`)
+  for (let t = 0; t <= 4; t += 1) {
+    const value = (yMax * t) / 4
+    const gy = y(value)
+    parts.push(
+      `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${width - padR}" y2="${gy.toFixed(1)}" stroke="var(--c-grid)" stroke-width="1"${t === 0 ? '' : ' stroke-dasharray="3 4"'}/>`,
+    )
+    parts.push(
+      `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="var(--c-muted)">${escapeHtml(
+        Number.isInteger(value) ? String(value) : value.toFixed(1),
+      )}</text>`,
+    )
+  }
+  const coords = values.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`)
+  const area = `M ${x(0).toFixed(1)} ${y(values[0]).toFixed(1)} ${values
+    .map((v, i) => `L ${x(i).toFixed(1)} ${y(v).toFixed(1)}`)
+    .join(' ')} L ${x(n - 1).toFixed(1)} ${y(0).toFixed(1)} L ${x(0).toFixed(1)} ${y(0).toFixed(1)} Z`
+  parts.push(`<path d="${area}" fill="${color}" fill-opacity="0.13" stroke="none"/>`)
+  parts.push(`<polyline points="${coords.join(' ')}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`)
+  for (let i = 0; i < n; i += 1) {
+    parts.push(
+      `<circle cx="${x(i).toFixed(1)}" cy="${y(values[i]).toFixed(1)}" r="3.2" fill="${color}"><title>${escapeHtml(
+        getLabel(points[i]),
+      )}：${values[i]}${escapeHtml(unit)}</title></circle>`,
+    )
+  }
+  const maxLabels = 7
+  const step = Math.max(1, Math.ceil(n / maxLabels))
+  for (let i = 0; i < n; i += step) {
+    parts.push(
+      `<text x="${x(i).toFixed(1)}" y="${height - 8}" text-anchor="middle" font-size="10.5" fill="var(--c-muted)">${escapeHtml(
+        shortTimeLabel(points[i].finishedAt),
+      )}</text>`,
+    )
+  }
+  if (n > 1 && (n - 1) % step !== 0) {
+    parts.push(
+      `<text x="${x(n - 1).toFixed(1)}" y="${height - 8}" text-anchor="end" font-size="10.5" fill="var(--c-muted)">${escapeHtml(
+        shortTimeLabel(points[n - 1].finishedAt),
+      )}</text>`,
+    )
+  }
+  parts.push('</svg>')
+  return parts.join('')
+}
+
+function svgStackedBars(points, series, { height = 190, width = 960 } = {}) {
+  const n = points.length
+  if (n === 0) return ''
+  const padL = 42
+  const padR = 18
+  const padT = 14
+  const padB = 28
+  const plotW = width - padL - padR
+  const plotH = height - padT - padB
+  const totals = points.map((p) => series.reduce((sum, s) => sum + (Number(s.getValue(p)) || 0), 0))
+  const yMax = Math.max(4, Math.ceil(Math.max(...totals) / 4) * 4)
+  const slot = plotW / n
+  const barW = Math.max(4, Math.min(44, slot * 0.62))
+  const yBottom = padT + plotH
+  const y = (v) => yBottom - (plotH * v) / yMax
+  const parts = []
+  parts.push(`<svg class="trend-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="风险等级趋势图">`)
+  for (let t = 0; t <= 4; t += 1) {
+    const value = (yMax * t) / 4
+    const gy = y(value)
+    parts.push(
+      `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${width - padR}" y2="${gy.toFixed(1)}" stroke="var(--c-grid)" stroke-width="1"${t === 0 ? '' : ' stroke-dasharray="3 4"'}/>`,
+    )
+    parts.push(
+      `<text x="${padL - 8}" y="${(gy + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="var(--c-muted)">${escapeHtml(
+        Number.isInteger(value) ? String(value) : value.toFixed(1),
+      )}</text>`,
+    )
+  }
+  for (let i = 0; i < n; i += 1) {
+    const x0 = padL + slot * i + (slot - barW) / 2
+    let acc = 0
+    for (const s of series) {
+      const v = Number(s.getValue(points[i])) || 0
+      if (v <= 0) continue
+      const h = (plotH * v) / yMax
+      const ry = yBottom - acc - h
+      parts.push(
+        `<rect x="${x0.toFixed(1)}" y="${ry.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, h).toFixed(1)}" fill="${s.color}"><title>${escapeHtml(
+          shortTimeLabel(points[i].finishedAt),
+        )} ${escapeHtml(s.label)}：${v} 项</title></rect>`,
+      )
+      acc += h
+    }
+  }
+  const maxLabels = 7
+  const step = Math.max(1, Math.ceil(n / maxLabels))
+  for (let i = 0; i < n; i += step) {
+    const cx = padL + slot * i + slot / 2
+    parts.push(
+      `<text x="${cx.toFixed(1)}" y="${height - 8}" text-anchor="middle" font-size="10.5" fill="var(--c-muted)">${escapeHtml(
+        shortTimeLabel(points[i].finishedAt),
+      )}</text>`,
+    )
+  }
+  parts.push('</svg>')
+  return parts.join('')
+}
+
+function buildTrendMiniSvg(points) {
+  if (!Array.isArray(points) || points.length === 0) return ''
+  const n = points.length
+  if (n === 1) {
+    return '<p class="empty">目前只有 1 次快照，后续巡检会自动在此显示趋势。</p>'
+  }
+  return svgLineChart(points, {
+    getValue: (p) => p.summary.openPorts,
+    getLabel: (p) => formatLocalTime(p.finishedAt),
+    color: 'var(--c-open)',
+    height: 150,
+    unit: ' 个',
+  })
+}
+
+function assetDashboardFile(scopePath) {
+  const base =
+    basename(scopePath)
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .slice(0, 60) || 'scope'
+  return join(dirname(scopePath), `${base}-dashboard.html`)
+}
+
+function buildPortLifecycle(snapshots) {
+  const map = new Map()
+  const latestIndex = snapshots.length - 1
+  snapshots.forEach((snap, index) => {
+    const at = String(snap?.finishedAt ?? '')
+    for (const item of Array.isArray(snap?.results) ? snap.results : []) {
+      for (const port of Array.isArray(item?.ports) ? item.ports : []) {
+        const key = `${item.address}|${port.port}`
+        let row = map.get(key)
+        if (!row) {
+          row = {
+            name: String(item.name ?? ''),
+            target: String(item.target ?? ''),
+            address: String(item.address ?? ''),
+            port: Number(port.port),
+            protocol: '',
+            httpServer: '',
+            banner: '',
+            firstSeen: at,
+            lastSeen: at,
+            seenCount: 0,
+            lastIndex: -1,
+            prints: new Set(),
+          }
+          map.set(key, row)
+        }
+        row.name = String(item.name ?? row.name)
+        row.target = String(item.target ?? row.target)
+        row.protocol = String(port.protocol ?? '')
+        row.httpServer = String(port.httpServer ?? '')
+        row.banner = String(port.banner ?? '')
+        row.lastSeen = at
+        row.seenCount += 1
+        row.lastIndex = index
+        row.prints.add(`${port.protocol ?? ''}|${port.httpServer ?? ''}|${port.banner ?? ''}|${port.tlsSubject ?? ''}`)
+      }
+    }
+  })
+  return [...map.values()]
+    .map(({ prints, lastIndex, ...row }) => ({
+      ...row,
+      status: lastIndex === latestIndex ? (row.seenCount > 1 ? '持续开放' : '最近新增') : '最近关闭',
+      fingerprintChanges: Math.max(0, prints.size - 1),
+    }))
+    .sort(
+      (a, b) =>
+        (a.status === '最近关闭' ? 1 : 0) - (b.status === '最近关闭' ? 1 : 0) ||
+        String(b.lastSeen).localeCompare(String(a.lastSeen)) ||
+        a.address.localeCompare(b.address) ||
+        a.port - b.port,
+    )
+}
+
+/** 生成单文件离线资产巡检趋势看板（内联 SVG 图表、深色模式、打印友好、无外部资源）。 */
+function buildAssetDashboard(meta, snapshots) {
+  const esc = escapeHtml
+  const points = snapshots.map(normalizeSnapshotSummary)
+  const latestPoint = points[points.length - 1]
+  const latestSummary = latestPoint.summary
+  const latestRaw = snapshots[snapshots.length - 1]
+  const previousRaw = snapshots.length > 1 ? snapshots[snapshots.length - 2] : null
+  const latestDiff = previousRaw
+    ? diffAssetSnapshots(previousRaw, latestRaw.results)
+    : { baseline: true, previousAt: '', added: [], removed: [], changed: [], unchanged: 0 }
+  const lifecycle = buildPortLifecycle(snapshots)
+  const riskCounts = latestSummary.risks
+  const latestGaps = Array.isArray(latestRaw?.scopeGaps) ? latestRaw.scopeGaps : []
+  const riskSeries = [
+    { key: 'critical', label: '紧急', color: 'var(--c-critical)', getValue: (p) => p.summary.risks.critical },
+    { key: 'high', label: '高', color: 'var(--c-high)', getValue: (p) => p.summary.risks.high },
+    { key: 'medium', label: '中', color: 'var(--c-medium)', getValue: (p) => p.summary.risks.medium },
+    { key: 'low', label: '低', color: 'var(--c-low)', getValue: (p) => p.summary.risks.low },
+  ]
+  const partialCount = points.filter((p) => p.summary.partial).length
+
+  const out = []
+  out.push('<!DOCTYPE html>')
+  out.push('<html lang="zh-CN">')
+  out.push('<head>')
+  out.push('<meta charset="utf-8">')
+  out.push('<meta name="viewport" content="width=device-width, initial-scale=1">')
+  out.push('<meta name="color-scheme" content="light dark">')
+  out.push(`<title>资产巡检趋势看板 — ${esc(meta.scope)}</title>`)
+  out.push('<style>')
+  out.push(
+    ':root{color-scheme:light dark;--bg:#f4f5f7;--card:#ffffff;--ink:#1b1f24;--muted:#5b6470;--line:#d9dde3;--soft:#eef1f5;--ok:#177245;--ok-bg:#e5f4ea;--warn:#8a5200;--warn-bg:#fdf0d9;--bad:#b3261e;--bad-bg:#fbe6e4;--c-open:#2563eb;--c-critical:#b3261e;--c-high:#d97706;--c-medium:#ca8a04;--c-low:#64748b;--c-grid:#d9dde3}',
+  )
+  out.push(
+    '@media (prefers-color-scheme:dark){:root{--bg:#12151a;--card:#1a1f26;--ink:#e8ecf1;--muted:#9aa6b4;--line:#2c3540;--soft:#232b34;--ok:#65d08d;--ok-bg:#16301f;--warn:#f0b357;--warn-bg:#33270f;--bad:#ff8a80;--bad-bg:#3a1a17;--c-open:#7cb7ff;--c-critical:#ff8a80;--c-high:#f0b357;--c-medium:#f0d264;--c-low:#9aa6b4;--c-grid:#2c3540}}',
+  )
+  out.push('*{box-sizing:border-box}')
+  out.push('body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.55}')
+  out.push('.wrap{max-width:1120px;margin:0 auto;padding:28px 20px 44px}')
+  out.push('.kicker{font-size:12px;letter-spacing:.08em;color:var(--muted);margin:0}')
+  out.push('h1{font-size:24px;font-weight:650;margin:6px 0 12px;line-height:1.3;word-break:break-word}')
+  out.push('.sub{display:flex;flex-wrap:wrap;gap:6px 8px}')
+  out.push('.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);background:var(--card);font-size:12px;color:var(--ink);white-space:nowrap}')
+  out.push('.badge.ok{color:var(--ok);background:var(--ok-bg);border-color:transparent}')
+  out.push('.badge.warn{color:var(--warn);background:var(--warn-bg);border-color:transparent}')
+  out.push('.badge.bad,.badge.kev{color:var(--bad);background:var(--bad-bg);border-color:transparent;}')
+  out.push('.badge.kev{font-weight:600}')
+  out.push('.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:10px;margin:18px 0 8px}')
+  out.push('.stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}')
+  out.push('.stat .num{font-size:25px;font-weight:650;line-height:1.2}')
+  out.push('.stat .num.ok{color:var(--ok)}.stat .num.warn{color:var(--warn)}.stat .num.bad{color:var(--bad)}')
+  out.push('.stat .label{font-size:12px;color:var(--muted);margin-top:2px}')
+  out.push('h2{font-size:16px;font-weight:650;margin:28px 0 10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}')
+  out.push('h2 .count{font-size:12px;font-weight:400;color:var(--muted)}')
+  out.push('.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:12px;break-inside:avoid}')
+  out.push('.gap-banner{background:var(--bad-bg);border:1px solid var(--bad);border-radius:12px;padding:12px 15px;margin:14px 0 6px}')
+  out.push('.gap-banner .gap-title{color:var(--bad);font-weight:650;margin-bottom:4px}')
+  out.push('.gap-banner ul{margin:6px 0 0;padding-left:18px;font-size:12.5px;word-break:break-word}')
+  out.push('.note{background:var(--warn-bg);border:1px solid var(--warn);color:var(--warn);border-radius:10px;padding:9px 12px;margin:10px 0 0;font-size:12.5px}')
+  out.push('.trend-svg{width:100%;height:auto;display:block}')
+  out.push('.trend-legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;color:var(--muted);margin-top:8px}')
+  out.push('.trend-legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}')
+  out.push('.mono{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:12.5px}')
+  out.push('.muted{color:var(--muted)}')
+  out.push('table.data{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:8px}')
+  out.push('table.data th{text-align:left;color:var(--muted);font-weight:500;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}')
+  out.push('table.data td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-word}')
+  out.push('table.data tr:last-child td{border-bottom:0}')
+  out.push('.diff-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;font-size:13px}')
+  out.push('.diff-list li{padding:8px 10px;border-radius:10px;background:var(--soft);border-left:3px solid var(--line);word-break:break-word}')
+  out.push('.diff-list li.added{border-left-color:var(--bad)}.diff-list li.removed{border-left-color:var(--ok)}.diff-list li.changed{border-left-color:var(--warn)}')
+  out.push('.empty{color:var(--muted);font-size:13px;margin:4px 0}')
+  out.push('.scroll{overflow-x:auto}')
+  out.push('footer{margin-top:30px;border-top:1px solid var(--line);padding-top:14px;color:var(--muted);font-size:12px}')
+  out.push('footer ul{margin:6px 0 0;padding-left:18px}footer li{margin:3px 0}')
+  out.push('@media print{body{background:#fff}.card,.stat{break-inside:avoid}.wrap{max-width:none;padding:0}}')
+  out.push('</style>')
+  out.push('</head>')
+  out.push('<body>')
+  out.push('<div class="wrap">')
+
+  out.push('<header>')
+  out.push('<p class="kicker">资产巡检趋势看板 · dsh-plugin-vuln-hunter</p>')
+  out.push(`<h1>${esc(meta.scope)}</h1>`)
+  out.push('<div class="sub">')
+  out.push(`<span class="badge">授权编号 ${esc(meta.authorizationRef)}</span>`)
+  out.push(`<span class="badge">授权人 ${esc(meta.authorizedBy)}</span>`)
+  out.push(`<span class="badge">授权有效期 ${esc(meta.validFrom)} ~ ${esc(meta.validUntil)}</span>`)
+  if (meta.expired) out.push('<span class="badge bad">授权已过期（仅历史数据）</span>')
+  out.push(`<span class="badge">快照 ${snapshots.length} 次</span>`)
+  out.push(
+    `<span class="badge">${esc(shortTimeLabel(points[0].finishedAt))} ~ ${esc(shortTimeLabel(latestPoint.finishedAt))}</span>`,
+  )
+  out.push(`<span class="badge">看板生成 ${esc(formatLocalTime(meta.generatedAt))}</span>`)
+  out.push('</div>')
+  out.push('</header>')
+
+  if (latestSummary.scopeGaps > 0) {
+    out.push('<div class="gap-banner">')
+    out.push(`<div class="gap-title">最近一次巡检存在 ${latestSummary.scopeGaps} 个范围缺口（公网地址未授权，未扫描）</div>`)
+    out.push('<div>这些目标登记在授权范围内，但没有被扫描；若实际对公网开放，其上的 VNC/RDP、数据库、缓存、Docker API 等服务应视为紧急暴露。确认授权后请在对应资产设置 <span class="mono">"allowPublic": true</span> 并重新扫描。</div>')
+    if (latestGaps.length > 0) {
+      out.push('<ul>')
+      for (const gap of latestGaps.slice(0, 8)) {
+        out.push(`<li><b>${esc(gap.name)}</b> · <span class="mono">${esc(gap.target)} → ${esc(gap.address)}</span></li>`)
+      }
+      if (latestGaps.length > 8) out.push(`<li>…等 ${latestGaps.length} 个</li>`)
+      out.push('</ul>')
+    }
+    out.push('</div>')
+  }
+  if (latestSummary.publicTargets > 0) {
+    out.push(
+      `<div class="note">最近一次巡检包含 ${latestSummary.publicTargets} 个公网目标（已授权）：其暴露服务与旧 TLS 协议等风险已按暴露面上调，最高为紧急。</div>`,
+    )
+  }
+
+  const statCards = [
+    ['快照次数', String(snapshots.length), ''],
+    ['当前开放端口', String(latestSummary.openPorts), latestSummary.openPorts > 0 ? 'ok' : ''],
+    ['最近新增端口', String(latestSummary.added ?? 0), (latestSummary.added ?? 0) > 0 ? 'bad' : ''],
+    ['最近关闭端口', String(latestSummary.removed ?? 0), ''],
+    ['紧急风险', String(riskCounts.critical), riskCounts.critical > 0 ? 'bad' : ''],
+    ['高风险', String(riskCounts.high), riskCounts.high > 0 ? 'bad' : ''],
+    ['中风险', String(riskCounts.medium), riskCounts.medium > 0 ? 'warn' : ''],
+    ['EOL 问题', String(latestSummary.eolIssues), latestSummary.eolIssues > 0 ? 'warn' : ''],
+    ['范围缺口', String(latestSummary.scopeGaps), latestSummary.scopeGaps > 0 ? 'bad' : ''],
+    ['公网目标', String(latestSummary.publicTargets), latestSummary.publicTargets > 0 ? 'warn' : ''],
+  ]
+  out.push('<section class="stats">')
+  for (const [label, num, cls] of statCards) {
+    out.push(`<div class="stat"><div class="num ${cls}">${esc(num)}</div><div class="label">${esc(label)}</div></div>`)
+  }
+  out.push('</section>')
+
+  out.push(`<h2>开放端口趋势 <span class="count">${snapshots.length} 次快照，当前 ${latestSummary.openPorts} 个开放端口</span></h2>`)
+  out.push('<div class="card">')
+  out.push(
+    svgLineChart(points, {
+      getValue: (p) => p.summary.openPorts,
+      getLabel: (p) => formatLocalTime(p.finishedAt),
+      color: 'var(--c-open)',
+      unit: ' 个',
+    }),
+  )
+  out.push('</div>')
+
+  out.push('<h2>风险等级趋势 <span class="count">每次巡检的紧急 / 高 / 中 / 低风险项数</span></h2>')
+  out.push('<div class="card">')
+  out.push(svgStackedBars(points, riskSeries))
+  out.push('<div class="trend-legend">')
+  for (const s of riskSeries) {
+    out.push(`<span><i style="background:${s.color}"></i>${esc(s.label)}风险（当前 ${esc(riskCounts[s.key] ?? 0)} 项）</span>`)
+  }
+  out.push('</div>')
+  if (partialCount > 0) {
+    out.push(`<p class="empty">注：有 ${partialCount} 次早期快照（v0.12 及更早版本）只保存了端口结果，未记录风险/EOL/范围缺口明细，按 0 展示。</p>`)
+  }
+  out.push('</div>')
+
+  out.push(`<h2>最近一次变化 <span class="count">${previousRaw ? `对比 ${esc(formatLocalTime(previousRaw.finishedAt))}` : '仅 1 次快照'}</span></h2>`)
+  out.push('<div class="card">')
+  if (!previousRaw) {
+    out.push('<p class="empty">目前只有 1 次快照，尚无历史可对比；后续巡检会自动计算新增/关闭/变化。</p>')
+  } else if (latestDiff.added.length === 0 && latestDiff.removed.length === 0 && latestDiff.changed.length === 0) {
+    out.push(`<p class="empty">与上次相比无变化，${esc(latestDiff.unchanged)} 个开放端口状态未变。</p>`)
+  } else {
+    out.push('<ul class="diff-list">')
+    for (const item of latestDiff.added) {
+      out.push(
+        `<li class="added"><b>新增开放</b> ${esc(item.name)}（${esc(item.address)}）:${esc(item.port)} · ${esc(item.protocol || 'tcp')}${
+          item.httpServer || item.banner ? ` · ${esc(item.httpServer || item.banner)}` : ''
+        }</li>`,
+      )
+    }
+    for (const item of latestDiff.removed) {
+      out.push(
+        `<li class="removed"><b>已关闭</b> ${esc(item.name)}（${esc(item.address)}）:${esc(item.port)} · 上次为 ${esc(item.protocol || 'tcp')}</li>`,
+      )
+    }
+    for (const item of latestDiff.changed) {
+      out.push(
+        `<li class="changed"><b>指纹或状态变化</b> ${esc(item.name)}（${esc(item.address)}）:${esc(item.port)} · ${esc(item.changes.join('；'))}</li>`,
+      )
+    }
+    out.push('</ul>')
+    if (latestDiff.unchanged > 0) out.push(`<p class="empty">其余 ${esc(latestDiff.unchanged)} 个开放端口无变化。</p>`)
+  }
+  out.push('</div>')
+
+  out.push(`<h2>快照时间线 <span class="count">共 ${snapshots.length} 次，最新在前</span></h2>`)
+  out.push('<div class="card scroll"><table class="data"><thead><tr><th>巡检时间</th><th>开放端口</th><th>新增</th><th>关闭</th><th>变化</th><th>紧急</th><th>高</th><th>中</th><th>低</th><th>EOL</th><th>范围缺口</th><th>公网目标</th></tr></thead><tbody>')
+  for (let i = points.length - 1; i >= 0; i -= 1) {
+    const p = points[i]
+    const s = p.summary
+    const r = s.risks
+    out.push('<tr>')
+    out.push(`<td class="mono">${esc(formatLocalTime(p.finishedAt))}${s.partial ? ' <span class="muted">（早期）</span>' : ''}</td>`)
+    out.push(`<td>${esc(s.openPorts)}</td>`)
+    out.push(`<td>${esc(s.added)}</td>`)
+    out.push(`<td>${esc(s.removed)}</td>`)
+    out.push(`<td>${esc(s.changed)}</td>`)
+    out.push(`<td>${esc(r.critical)}</td>`)
+    out.push(`<td>${esc(r.high)}</td>`)
+    out.push(`<td>${esc(r.medium)}</td>`)
+    out.push(`<td>${esc(r.low)}</td>`)
+    out.push(`<td>${esc(s.eolIssues)}</td>`)
+    out.push(`<td>${esc(s.scopeGaps)}</td>`)
+    out.push(`<td>${esc(s.publicTargets)}</td>`)
+    out.push('</tr>')
+  }
+  out.push('</tbody></table></div>')
+
+  out.push(`<h2>端口生命周期 <span class="count">${lifecycle.length} 个开放过的端口</span></h2>`)
+  out.push('<div class="card scroll">')
+  if (lifecycle.length === 0) {
+    out.push('<p class="empty">所有快照中都没有发现开放端口。</p>')
+  } else {
+    out.push('<table class="data"><thead><tr><th>目标</th><th>地址:端口</th><th>当前状态</th><th>最近指纹</th><th>首次发现</th><th>最近发现</th><th>出现次数</th><th>指纹变化</th></tr></thead><tbody>')
+    for (const row of lifecycle) {
+      const statusClass = row.status === '最近新增' ? 'bad' : row.status === '最近关闭' ? 'warn' : 'ok'
+      const fp = [row.protocol, row.httpServer || row.banner].filter(Boolean).join(' · ') || '—'
+      out.push('<tr>')
+      out.push(`<td>${esc(row.name)}</td>`)
+      out.push(`<td class="mono">${esc(row.address)}:${esc(row.port)}</td>`)
+      out.push(`<td><span class="badge ${statusClass}">${esc(row.status)}</span></td>`)
+      out.push(`<td class="mono">${esc(fp)}</td>`)
+      out.push(`<td class="mono">${esc(formatLocalTime(row.firstSeen))}</td>`)
+      out.push(`<td class="mono">${esc(formatLocalTime(row.lastSeen))}</td>`)
+      out.push(`<td>${esc(row.seenCount)}</td>`)
+      out.push(`<td>${row.fingerprintChanges > 0 ? `${esc(row.fingerprintChanges)} 次` : '—'}</td>`)
+      out.push('</tr>')
+    }
+    out.push('</tbody></table>')
+  }
+  out.push('</div>')
+
+  out.push('<footer>')
+  out.push(`<div>看板生成时间 ${esc(formatLocalTime(meta.generatedAt))} · 授权编号 ${esc(meta.authorizationRef)}${meta.historyPath ? ` · 历史快照 ${esc(meta.historyPath)}` : ''}</div>`)
+  out.push('<ul>')
+  out.push('<li>本看板仅汇总本地历史巡检快照，生成过程不发起任何网络请求；数据来自授权范围内的 TCP 连通性、TLS 证书、HTTP HEAD 响应头与横幅等非侵入式指纹信息。</li>')
+  out.push('<li>未进行漏洞验证或利用、未发送攻击载荷、未尝试登录或绕过认证、未做目录爆破或压力测试。</li>')
+  out.push('<li>快照最多保留最近 30 次；早期版本快照（无摘要）只统计开放端口，风险/EOL/缺口按 0 展示。</li>')
+  out.push('<li>公网目标（已授权）的暴露服务与旧 TLS 协议等风险会按暴露面上调等级；未授权公网目标不扫描，作为范围缺口提示。</li>')
+  out.push('<li>配置与暴露面风险基于自动指纹与启发式判断，可能受反向代理、自定义配置或认证网关影响，请结合人工核实。</li>')
   out.push('</ul>')
   out.push('</footer>')
   out.push('</div>')
@@ -3247,6 +3973,34 @@ const ASSET_EOL_SCHEMA = {
     'name', 'address', 'port', 'product', 'slug', 'version', 'cycle', 'status',
     'eolDate', 'latest', 'latestReleaseDate', 'outdated', 'error',
   ],
+}
+
+const ASSET_SCOPE_GAP_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string' },
+    target: { type: 'string' },
+    address: { type: 'string' },
+    reason: { type: 'string' },
+    level: { type: 'string' },
+    title: { type: 'string' },
+    detail: { type: 'string' },
+  },
+  required: ['name', 'target', 'address', 'reason', 'level', 'title', 'detail'],
+}
+
+const ASSET_RISK_COUNTS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    critical: { type: 'number' },
+    high: { type: 'number' },
+    medium: { type: 'number' },
+    low: { type: 'number' },
+    info: { type: 'number' },
+  },
+  required: ['critical', 'high', 'medium', 'low', 'info'],
 }
 
 // ---------- Webhook 通知（企业微信 / 钉钉 / 飞书 / 通用 JSON） ----------
@@ -3361,13 +4115,30 @@ function collectWebhookReasons(result) {
         .join('；')}${eolAlerts.length > 5 ? ' 等' : ''}`,
     )
   }
-  const highRisks = (result.risks ?? []).filter((risk) => risk.level === 'high')
-  if (highRisks.length > 0) {
+  const gaps = Array.isArray(result.scopeGaps) ? result.scopeGaps : []
+  if (gaps.length > 0) {
     reasons.push(
-      `高风险 ${highRisks.length} 项：${highRisks
+      `范围缺口 ${gaps.length} 个（公网目标未授权未扫描）：${gaps
         .slice(0, 5)
-        .map((risk) => `${risk.name}（${risk.address}:${risk.port}）${risk.title}`)
-        .join('；')}${highRisks.length > 5 ? ' 等' : ''}`,
+        .map((gap) => `${gap.name}（${gap.target}→${gap.address}）`)
+        .join('；')}${gaps.length > 5 ? ' 等' : ''}；若实际在公网，其暴露服务风险为紧急`,
+    )
+  }
+  const urgentRisks = (result.risks ?? []).filter((risk) => risk.level === 'critical' || risk.level === 'high')
+  if (urgentRisks.length > 0) {
+    const criticalCount = urgentRisks.filter((risk) => risk.level === 'critical').length
+    const highCount = urgentRisks.length - criticalCount
+    const label = [
+      criticalCount > 0 ? `紧急 ${criticalCount} 项` : '',
+      highCount > 0 ? `高风险 ${highCount} 项` : '',
+    ]
+      .filter(Boolean)
+      .join('、')
+    reasons.push(
+      `${label}：${urgentRisks
+        .slice(0, 5)
+        .map((risk) => `${risk.name}（${risk.address}${risk.port ? `:${risk.port}` : ''}）${risk.title}`)
+        .join('；')}${urgentRisks.length > 5 ? ' 等' : ''}`,
     )
   }
   return reasons
@@ -3382,11 +4153,14 @@ function buildWebhookMarkdown(result, reasons, title) {
       result.diff.added.length > 0 ? `（较上次新增 ${result.diff.added.length} 个）` : ''
     }`,
   ]
+  if ((result.scopeGaps ?? []).length > 0) {
+    lines.push(`**范围缺口**：${result.scopeGaps.length} 个公网目标未授权、未扫描（确认授权后设置 allowPublic=true 并复扫）`)
+  }
   if (reasons.length > 0) {
     lines.push('', '**需要关注**：')
     for (const reason of reasons) lines.push(`- ${cleanText(reason, 400)}`)
   } else {
-    lines.push('', '本次巡检未发现新增端口、指纹变化、证书到期、EOL 或高风险项。')
+    lines.push('', '本次巡检未发现新增端口、指纹变化、证书到期、EOL、范围缺口或高风险/紧急项。')
   }
   return truncateBytes(lines.join('\n'), 3200)
 }
@@ -3401,6 +4175,14 @@ function buildGenericWebhookPayload(result, reasons, title, markdown) {
     authorizedBy: result.authorizedBy,
     finishedAt: result.finishedAt,
     openPorts: result.openPorts,
+    scopeGaps: (result.scopeGaps ?? []).map((gap) => ({
+      name: gap.name,
+      target: gap.target,
+      address: gap.address,
+      reason: gap.reason,
+      level: gap.level,
+      title: gap.title,
+    })),
     newPorts: diff.added.map((item) => ({
       name: item.name,
       address: item.address,
@@ -3534,7 +4316,7 @@ const ASSET_RISK_SCHEMA = {
 export const assetScanTool = {
   name: 'asset_scan',
   description:
-    '在已获得书面授权的范围内，对登记在授权范围清单（JSON）中的资产做非侵入式盘点：TCP 端口连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头（含安全响应头）与简单服务横幅，识别配置与暴露面风险（旧 TLS 协议/弱加密套件、证书过期/即将到期/自签、缺失 HSTS/CSP 等安全响应头、Redis/MongoDB/Docker API/Elasticsearch/Memcached 等疑似暴露、敏感端口开放），核对 OSV 漏洞与 endoflife.date 生命周期（EOL），可选生成 Markdown 报告或单文件 HTML 巡检卡片（output 以 .html 结尾）。硬性约束：只扫描清单列出的目标与端口；省略 confirm 时仅做 dry-run 预检、不发起任何网络请求；必须传入与清单中 authorizationRef 完全一致的 confirm 才会真正发包；清单需包含授权人、授权编号、有效期；拒绝云元数据/链路本地/组播地址和超出上限的网段；公网目标需在清单中显式 allowPublicTargets=true；单次最多 64 个目标、24 端口/目标、1200 次连接。只做连通性与指纹识别，不做漏洞验证、不发送攻击载荷、不尝试登录或绕过认证、不做目录爆破或压力测试。每次实际扫描会保存历史快照并与上次结果对比（新增开放端口、已关闭端口、指纹/状态变化），还会把识别到的服务指纹版本（映射表覆盖 Jetty、Undertow、Gunicorn、Werkzeug、Twisted Web、CherryPy、Waitress、Tornado、aiohttp、Uvicorn、Daphne、mod_wsgi、Meinheld、WEBrick、Phusion Passenger、Cowboy 等；nginx、Apache、IIS、PHP、OpenSSH、OpenResty、Tomcat/Coyote 等标注为未覆盖）交给 OSV 核对已知漏洞。当用户要求巡检自有资产、盘点开放端口、识别服务指纹、对比新增端口或做定时巡检时调用。可选把结果推送到 Webhook：按域名自动识别企业微信、钉钉、飞书机器人，其他地址发送通用 JSON；默认仅在有新增开放端口、指纹变化、证书 30 天内到期、EOL 风险或高风险项时推送，也可设为每次都推送（巡检日报）。',
+    '在已获得书面授权的范围内，对登记在授权范围清单（JSON）中的资产做非侵入式盘点：TCP 端口连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头（含安全响应头）与简单服务横幅，识别配置与暴露面风险（旧 TLS 协议/弱加密套件、证书过期/即将到期/自签、缺失 HSTS/CSP 等安全响应头、VNC(RFB)/Redis/MongoDB/Docker API/Elasticsearch/Memcached 等疑似暴露、敏感端口开放），核对 OSV 漏洞与 endoflife.date 生命周期（EOL），可选生成 Markdown 报告或单文件 HTML 巡检卡片（output 以 .html 结尾）。硬性约束：只扫描清单列出的目标与端口；省略 confirm 时仅做 dry-run 预检、不发起任何网络请求；必须传入与清单中 authorizationRef 完全一致的 confirm 才会真正发包；清单需包含授权人、授权编号、有效期；拒绝云元数据/链路本地/组播地址和超出上限的网段；公网目标默认不扫描，并在 scopeGaps/risks 中列为“范围缺口”明确告警，必须在资产上设置 allowPublic=true 或清单级 allowPublicTargets=true 才放行（放行后公网目标的暴露服务/旧 TLS 等风险上调，最高为 critical 紧急）；单次最多 64 个目标、24 端口/目标、1200 次连接。只做连通性与指纹识别，不做漏洞验证、不发送攻击载荷、不尝试登录或绕过认证、不做目录爆破或压力测试。每次实际扫描会保存历史快照（含摘要用于趋势看板）并与上次结果对比（新增开放端口、已关闭端口、指纹/状态变化），还会把识别到的服务指纹版本（映射表覆盖 Jetty、Undertow、Gunicorn、Werkzeug、Twisted Web、CherryPy、Waitress、Tornado、aiohttp、Uvicorn、Daphne、mod_wsgi、Meinheld、WEBrick、Phusion Passenger、Cowboy 等；nginx、Apache、IIS、PHP、OpenSSH、OpenResty、Tomcat/Coyote 等标注为未覆盖）交给 OSV 核对已知漏洞。当用户要求巡检自有资产、盘点开放端口、识别服务指纹、对比新增端口或做定时巡检时调用；需要跨多次巡检的趋势看板时配合 asset_dashboard 生成。可选把结果推送到 Webhook：按域名自动识别企业微信、钉钉、飞书机器人，其他地址发送通用 JSON；默认仅在有新增开放端口、指纹变化、证书 30 天内到期、EOL 风险、范围缺口或高风险/紧急项时推送，也可设为每次都推送（巡检日报）。',
   parameters: {
     type: 'object',
     properties: {
@@ -3606,6 +4388,7 @@ export const assetScanTool = {
               name: { type: 'string' },
               target: { type: 'string' },
               address: { type: 'string' },
+              isPublic: { type: 'boolean' },
               checkedPorts: { type: 'number' },
               ports: {
                 type: 'array',
@@ -3643,10 +4426,11 @@ export const assetScanTool = {
                 },
               },
             },
-            required: ['name', 'target', 'address', 'checkedPorts', 'ports'],
+            required: ['name', 'target', 'address', 'isPublic', 'checkedPorts', 'ports'],
           },
         },
         skipped: { type: 'array', items: { type: 'string' } },
+        scopeGaps: { type: 'array', items: ASSET_SCOPE_GAP_SCHEMA },
         warnings: { type: 'array', items: { type: 'string' } },
         outputPath: { type: 'string' },
         startedAt: { type: 'string' },
@@ -3674,6 +4458,7 @@ export const assetScanTool = {
         'openPorts',
         'results',
         'skipped',
+        'scopeGaps',
         'warnings',
         'outputPath',
         'startedAt',
@@ -3697,7 +4482,9 @@ export const assetScanTool = {
       openPorts: value.openPorts,
       newPorts: value.diff.added.length,
       fingerprintHits: value.fingerprintChecks.filter((check) => check.vulnCount > 0).length,
+      criticalRisks: value.risks.filter((risk) => risk.level === 'critical').length,
       highRisks: value.risks.filter((risk) => risk.level === 'high').length,
+      scopeGaps: value.scopeGaps.length,
       eolIssues: value.eolChecks.filter((check) => check.status === 'eol' || check.status === 'eol-soon').length,
     }),
   },
@@ -3725,19 +4512,23 @@ export const assetScanTool = {
     }
     const plan = parseScopeData(data)
     const planLines = plan.assets.map(
-      (asset) => `${asset.name}（${asset.address || `${asset.target}，域名执行时解析`}）：端口 ${asset.ports.join(', ')}`,
+      (asset) => `${asset.name}（${asset.address || `${asset.target}，域名执行时解析`}${asset.isPublic ? '，公网' : ''}）：端口 ${asset.ports.join(', ')}`,
     )
+    const gapText = summarizeScopeGaps(plan.scopeGaps)
 
     if (!confirm) {
       const now = new Date().toISOString()
       const text =
         `授权预检通过（dry-run，未发送任何网络请求）：范围「${plan.scope}」，授权人 ${plan.authorizedBy}，授权编号 ${plan.authorizationRef}，有效期 ${plan.validFrom} ~ ${plan.validUntil}。` +
-        `计划扫描 ${plan.plannedHosts} 个目标、${plan.plannedChecks} 次 TCP 连接：${planLines.join('；')}。` +
+        `计划扫描 ${plan.plannedHosts} 个目标、${plan.plannedChecks} 次 TCP 连接：${planLines.join('；') || '（无可扫描目标）'}。` +
+        (gapText ? `${gapText}` : '') +
         (webhookConfig
           ? `已配置 Webhook（${WEBHOOK_TYPE_LABEL[webhookConfig.type]}），dry-run 不会推送，确认扫描后才会发送。`
           : '') +
         (plan.warnings.length > 0 ? `注意：${plan.warnings.join('；')}。` : '') +
-        `请向用户确认后再以 confirm="${plan.authorizationRef}" 调用，届时才会真正发包。`
+        (plan.assets.length === 0
+          ? `当前没有可扫描目标：请先关闭范围缺口（在对应资产设置 "allowPublic": true 或清单级 "allowPublicTargets": true，并确认已获授权）后再扫描。`
+          : `请向用户确认后再以 confirm="${plan.authorizationRef}" 调用，届时才会真正发包。`)
       return {
         text,
         mode: 'dry-run',
@@ -3752,6 +4543,7 @@ export const assetScanTool = {
         openPorts: 0,
         results: [],
         skipped: [],
+        scopeGaps: plan.scopeGaps,
         warnings: plan.warnings,
         outputPath: '',
         startedAt: now,
@@ -3786,6 +4578,9 @@ export const assetScanTool = {
     // 先把域名全部解析并校验完，再发包，避免“扫到一半才发现越界”
     const targets = []
     const skipped = []
+    const scopeGaps = [...plan.scopeGaps]
+    const resolutionWarnings = []
+    let resolvedPublic = 0
     for (const asset of plan.assets) {
       if (asset.address) {
         targets.push({ ...asset })
@@ -3810,13 +4605,22 @@ export const assetScanTool = {
             `域名 ${asset.target} 解析到禁止扫描的地址 ${address}（${blocked}），已中止，未发送扫描请求`,
           )
         }
-        if (isPublicIp(address) && !plan.allowPublicTargets) {
-          throw new Error(
-            `域名 ${asset.target} 解析到公网地址 ${address}；请在授权范围中设置 "allowPublicTargets": true 并确认已获授权`,
-          )
+        const publicAddress = isPublicIp(address)
+        if (publicAddress && !asset.allowPublic) {
+          // 域名解析到公网地址但未授权：同样不扫描、列入范围缺口，不拖垮其他目标
+          if (!scopeGaps.some((gap) => gap.target === asset.target && gap.address === address)) {
+            scopeGaps.push(publicScopeGap(asset.name, asset.target, address))
+          }
+          continue
         }
-        targets.push({ ...asset, address, sni: asset.target })
+        if (publicAddress) resolvedPublic += 1
+        targets.push({ ...asset, address, sni: asset.target, isPublic: publicAddress })
       }
+    }
+    if (resolvedPublic > 0) {
+      resolutionWarnings.push(
+        `域名解析后包含 ${resolvedPublic} 个公网地址目标（已授权扫描）：公网直接暴露的服务/旧 TLS 等风险等级将上调，最高为紧急`,
+      )
     }
     if (targets.length > ASSET_MAX_HOSTS) {
       throw new Error(`域名解析后目标数量超限：${targets.length} 个，单次最多 ${ASSET_MAX_HOSTS} 个`)
@@ -3833,6 +4637,7 @@ export const assetScanTool = {
       name: target.name,
       target: target.target,
       address: target.address,
+      isPublic: target.isPublic === true,
       checkedPorts: target.ports.length,
       ports: outcomes
         .filter((item) => item.job.target === target && item.probe.open)
@@ -3846,34 +4651,27 @@ export const assetScanTool = {
       .filter((item) => item.ports.length > 0)
       .map((item) => `${item.name}（${item.address}）：${item.ports.map(describePortEntry).join('；')}`)
 
-    const warnings = [...plan.warnings]
+    const warnings = [...plan.warnings, ...resolutionWarnings]
     const useHistory = args?.history !== false
     let diff = emptyAssetDiff()
     let historyPath = ''
-    if (useHistory) {
-      const historyFile = assetHistoryFile(scopePath)
+    let historyFile = ''
+    let trend = []
+    if (useHistory && targets.length > 0) {
+      historyFile = assetHistoryFile(scopePath)
       let previous = null
       try {
         const snapshots = await readAssetHistory(historyFile)
         previous = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null
+        trend = snapshots.map(normalizeSnapshotSummary)
       } catch (error) {
         warnings.push(`读取历史快照失败（${error?.code ?? error?.message ?? error}），本次不做对比`)
       }
       diff = previous
         ? diffAssetSnapshots(previous, results)
         : { baseline: true, previousAt: '', added: [], removed: [], changed: [], unchanged: 0 }
-      try {
-        await appendAssetHistory(historyFile, {
-          finishedAt: finished.toISOString(),
-          startedAt: started.toISOString(),
-          authorizationRef: plan.authorizationRef,
-          scope: plan.scope,
-          results,
-        })
-        historyPath = historyFile
-      } catch (error) {
-        warnings.push(`写入历史快照失败（${error?.code ?? error?.message ?? error}）`)
-      }
+    } else if (useHistory && targets.length === 0) {
+      warnings.push('本次没有可扫描目标（目标全部为范围缺口或解析失败），未写入历史快照')
     }
     let fingerprintChecks = []
     let fingerprintUnmapped = []
@@ -3896,15 +4694,44 @@ export const assetScanTool = {
     const risks = sortRisks([
       ...results.flatMap((item) => item.ports.flatMap((port) => collectPortRisks(item, port))),
       ...eolRisks(eolChecks),
+      ...gapRisks(scopeGaps),
     ])
+    if (historyFile) {
+      try {
+        const summary = buildSnapshotSummary({
+          openPorts,
+          results,
+          risks,
+          eolChecks,
+          scopeGaps,
+          diff,
+          executedChecks: jobs.length,
+        })
+        await appendAssetHistory(historyFile, {
+          finishedAt: finished.toISOString(),
+          startedAt: started.toISOString(),
+          authorizationRef: plan.authorizationRef,
+          scope: plan.scope,
+          results,
+          scopeGaps,
+          summary,
+        })
+        historyPath = historyFile
+        trend = [...trend, { finishedAt: finished.toISOString(), summary }]
+      } catch (error) {
+        warnings.push(`写入历史快照失败（${error?.code ?? error?.message ?? error}）`)
+      }
+    }
 
     const diffText = describeDiff(diff)
     const fingerprintText = summarizeFingerprintChecks(fingerprintChecks, fingerprintUnmapped)
     const riskText = summarizeRisks(risks)
     const eolText = summarizeEol(eolChecks, eolUnsupported)
+    const scopeGapText = summarizeScopeGaps(scopeGaps)
     const text =
       `授权扫描完成（授权编号 ${plan.authorizationRef}，范围「${plan.scope}」，耗时 ${(durationMs / 1000).toFixed(1)}s）：` +
       `扫描 ${targets.length} 个目标 / ${jobs.length} 次连接，${openPorts} 个端口开放。` +
+      (scopeGapText ? `${scopeGapText}` : '') +
       (detailLines.length > 0 ? `开放端口：${detailLines.join('；')}。` : '未发现开放端口。') +
       (diffText ? `巡检对比：${diffText}` : '') +
       riskText +
@@ -3928,6 +4755,7 @@ export const assetScanTool = {
       openPorts,
       results,
       skipped,
+      scopeGaps,
       warnings,
       outputPath: '',
       startedAt: started.toISOString(),
@@ -3944,7 +4772,11 @@ export const assetScanTool = {
     if (reportPath) {
       try {
         await mkdir(dirname(reportPath), { recursive: true })
-        await writeFile(reportPath, reportIsHtml ? buildAssetHtml(result) : buildAssetMarkdown(result), 'utf8')
+        await writeFile(
+          reportPath,
+          reportIsHtml ? buildAssetHtml(result, trend) : buildAssetMarkdown(result, trend),
+          'utf8',
+        )
       } catch (error) {
         throw new Error(`写入资产扫描报告失败：${reportPath}（${error?.code ?? error?.message ?? error}）`)
       }
@@ -3965,7 +4797,7 @@ export const assetScanTool = {
           result.text = `${result.text}Webhook 推送失败（${result.notification.error}）；扫描结果不受影响。`
         }
       } else {
-        result.text = `${result.text}Webhook 已配置（${WEBHOOK_TYPE_LABEL[webhookConfig.type]}），本次无新增端口、指纹变化、证书到期、EOL 或高风险项，未推送。`
+        result.text = `${result.text}Webhook 已配置（${WEBHOOK_TYPE_LABEL[webhookConfig.type]}），本次无新增端口、指纹变化、证书到期、EOL、范围缺口或高风险/紧急项，未推送。`
       }
     }
     return result
@@ -4108,24 +4940,36 @@ function buildInventoryRows(plan, snapshots) {
     for (const asset of plan.assets) {
       rows.push(inventoryRow(asset, asset.address || asset.target, null, '未扫描', snapshots))
     }
-    return rows
-  }
-  for (const asset of plan.assets) {
-    const matches = latest.results.filter((item) =>
-      asset.address ? item.address === asset.address : item.target === asset.target,
-    )
-    if (matches.length === 0) {
-      rows.push(inventoryRow(asset, asset.address || asset.target, null, '未包含在最近一次扫描结果中', snapshots))
-      continue
-    }
-    for (const item of matches) {
-      const ports = Array.isArray(item.ports) ? [...item.ports].sort((a, b) => a.port - b.port) : []
-      if (ports.length === 0) {
-        rows.push(inventoryRow(asset, item.address, null, '无开放端口', snapshots))
+  } else {
+    for (const asset of plan.assets) {
+      const matches = latest.results.filter((item) =>
+        asset.address ? item.address === asset.address : item.target === asset.target,
+      )
+      if (matches.length === 0) {
+        rows.push(inventoryRow(asset, asset.address || asset.target, null, '未包含在最近一次扫描结果中', snapshots))
         continue
       }
-      for (const port of ports) rows.push(inventoryRow(asset, item.address, port, '开放', snapshots))
+      for (const item of matches) {
+        const ports = Array.isArray(item.ports) ? [...item.ports].sort((a, b) => a.port - b.port) : []
+        if (ports.length === 0) {
+          rows.push(inventoryRow(asset, item.address, null, '无开放端口', snapshots))
+          continue
+        }
+        for (const port of ports) rows.push(inventoryRow(asset, item.address, port, '开放', snapshots))
+      }
     }
+  }
+  // 公网未授权未扫描的目标也纳入台账，避免台账“看起来全覆盖”而漏掉范围缺口
+  for (const gap of Array.isArray(plan.scopeGaps) ? plan.scopeGaps : []) {
+    rows.push(
+      inventoryRow(
+        { name: gap.name, target: gap.target, address: gap.address },
+        gap.address,
+        null,
+        '未扫描（公网未授权）',
+        snapshots,
+      ),
+    )
   }
   return rows
 }
@@ -4304,6 +5148,12 @@ export const assetInventoryTool = {
       warnings.push(`授权范围已于 ${plan.validUntil} 过期，本清单仅为历史巡检结果导出，继续扫描前请更新授权`)
     }
     if (!latest) warnings.push('尚无巡检历史快照，清单仅包含登记的资产与端口，未包含开放状态')
+    const gapCount = Array.isArray(plan.scopeGaps) ? plan.scopeGaps.length : 0
+    if (gapCount > 0) {
+      warnings.push(
+        `授权清单存在 ${gapCount} 个范围缺口（公网地址未授权、未扫描），已在清单中标记为“未扫描（公网未授权）”；确认授权后设置 allowPublic=true 并重新巡检`,
+      )
+    }
     const text =
       `已导出资产清单：${outputPath}（${format} 格式，${rows.length} 行，${openPorts} 个开放端口；` +
       `${latest ? `基于最近一次巡检 ${latest.finishedAt}` : '尚无巡检快照，仅含登记资产'}，未发送任何网络请求）。` +
@@ -4331,6 +5181,156 @@ export const assetInventoryTool = {
 /**
  * @param {import('@deepseek-ai/cordis').Context} ctx
  */
+export const assetDashboardTool = {
+  name: 'asset_dashboard',
+  description:
+    '从授权范围清单与本地巡检历史快照生成单文件离线趋势看板（HTML，内联 SVG 图表，无任何外部资源）：开放端口走势、风险等级堆叠趋势（紧急/高/中/低）、快照时间线（新增/关闭/变化、EOL、范围缺口、公网目标）、最近变化、端口生命周期（首次/最近发现、持续开放/最近新增/最近关闭、指纹变化）。只读取本地文件并写一个 .html，不发起任何网络请求；需要至少一次巡检快照（先运行 asset_scan 或 scripts/asset-watch.mjs）。当用户要求查看巡检趋势、安全态势看板、多轮对比或端口生命周期时调用。',
+  parameters: {
+    type: 'object',
+    properties: {
+      path: {
+        type: 'string',
+        description: '授权范围清单 JSON 文件路径（与 asset_scan 使用的相同）',
+      },
+      output: {
+        type: 'string',
+        description:
+          '可选。趋势看板 HTML 输出路径（需以 .html 或 .htm 结尾）；省略时写到授权清单同目录 <清单名>-dashboard.html',
+      },
+    },
+    required: ['path'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string' },
+        outputPath: { type: 'string' },
+        scope: { type: 'string' },
+        authorizedBy: { type: 'string' },
+        authorizationRef: { type: 'string' },
+        validFrom: { type: 'string' },
+        validUntil: { type: 'string' },
+        expired: { type: 'boolean' },
+        snapshotCount: { type: 'number' },
+        firstScanAt: { type: 'string' },
+        lastScanAt: { type: 'string' },
+        openPorts: { type: 'number' },
+        riskCounts: ASSET_RISK_COUNTS_SCHEMA,
+        eolIssues: { type: 'number' },
+        scopeGaps: { type: 'number' },
+        historyPath: { type: 'string' },
+      },
+      required: [
+        'text',
+        'outputPath',
+        'scope',
+        'authorizedBy',
+        'authorizationRef',
+        'validFrom',
+        'validUntil',
+        'expired',
+        'snapshotCount',
+        'firstScanAt',
+        'lastScanAt',
+        'openPorts',
+        'riskCounts',
+        'eolIssues',
+        'scopeGaps',
+        'historyPath',
+      ],
+    },
+    render: (_args, value) => [{ type: 'text', text: value.text }],
+    presentationMeta: (_args, value) => ({
+      kind: 'asset-dashboard',
+      snapshotCount: value.snapshotCount,
+      openPorts: value.openPorts,
+      scopeGaps: value.scopeGaps,
+    }),
+  },
+  async execute(args) {
+    const rawPath = String(args?.path ?? '').trim()
+    if (!rawPath) throw new Error('asset_dashboard 需要 path 参数（授权范围清单 JSON 的路径）')
+    const scopePath = resolve(rawPath)
+    let raw
+    try {
+      raw = await readFile(scopePath, 'utf8')
+    } catch (error) {
+      throw new Error(`读取授权范围文件失败：${scopePath}（${error?.code ?? error?.message ?? error}）`)
+    }
+    let data
+    try {
+      data = JSON.parse(raw)
+    } catch (error) {
+      throw new Error(`授权范围文件不是合法 JSON：${error?.message ?? error}`)
+    }
+    const plan = parseScopeData(data, new Date(), { skipTimeCheck: true })
+    const expired = new Date().toISOString().slice(0, 10) > plan.validUntil
+    const historyPath = assetHistoryFile(scopePath)
+    const snapshots = await readAssetHistory(historyPath)
+    if (snapshots.length === 0) {
+      throw new Error(
+        `尚无巡检历史快照：${historyPath}（请先执行一次 asset_scan 或 scripts/asset-watch.mjs 完成巡检，再生成趋势看板）`,
+      )
+    }
+    const outputRaw = String(args?.output ?? '').trim()
+    let outputPath
+    if (outputRaw) {
+      outputPath = resolve(outputRaw)
+      if (!/\.(html|htm)$/i.test(outputPath)) throw new Error('趋势看板输出路径需要以 .html 或 .htm 结尾')
+    } else {
+      outputPath = assetDashboardFile(scopePath)
+    }
+    const generatedAt = new Date().toISOString()
+    const meta = {
+      scope: plan.scope,
+      authorizedBy: plan.authorizedBy,
+      authorizationRef: plan.authorizationRef,
+      validFrom: plan.validFrom,
+      validUntil: plan.validUntil,
+      expired,
+      generatedAt,
+      historyPath,
+    }
+    let html
+    try {
+      html = buildAssetDashboard(meta, snapshots)
+      await mkdir(dirname(outputPath), { recursive: true })
+      await writeFile(outputPath, html, 'utf8')
+    } catch (error) {
+      throw new Error(`写入趋势看板失败：${outputPath}（${error?.code ?? error?.message ?? error}）`)
+    }
+    const latest = normalizeSnapshotSummary(snapshots[snapshots.length - 1]).summary
+    const firstScanAt = String(snapshots[0]?.finishedAt ?? '')
+    const lastScanAt = String(snapshots[snapshots.length - 1]?.finishedAt ?? '')
+    const text =
+      `已生成资产巡检趋势看板：${outputPath}（${snapshots.length} 次快照，${firstScanAt} ~ ${lastScanAt}；` +
+      `当前开放端口 ${latest.openPorts} 个，风险 紧急 ${latest.risks.critical} / 高 ${latest.risks.high} / 中 ${latest.risks.medium} / 低 ${latest.risks.low}，` +
+      `EOL 问题 ${latest.eolIssues} 个，范围缺口 ${latest.scopeGaps} 个；未发送任何网络请求）。` +
+      (expired ? `注意：授权范围已于 ${plan.validUntil} 过期，本看板仅为历史巡检结果汇总。` : '')
+    return {
+      text,
+      outputPath,
+      scope: plan.scope,
+      authorizedBy: plan.authorizedBy,
+      authorizationRef: plan.authorizationRef,
+      validFrom: plan.validFrom,
+      validUntil: plan.validUntil,
+      expired,
+      snapshotCount: snapshots.length,
+      firstScanAt,
+      lastScanAt,
+      openPorts: latest.openPorts,
+      riskCounts: { ...latest.risks },
+      eolIssues: latest.eolIssues,
+      scopeGaps: latest.scopeGaps,
+      historyPath,
+    }
+  },
+}
+
 export function apply(ctx) {
   ctx.tools.register(vulnLookupTool)
   ctx.tools.register(vulnScanManifestTool)
@@ -4338,4 +5338,5 @@ export function apply(ctx) {
   ctx.tools.register(vulnFixTool)
   ctx.tools.register(assetScanTool)
   ctx.tools.register(assetInventoryTool)
+  ctx.tools.register(assetDashboardTool)
 }

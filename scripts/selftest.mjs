@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { apply } from '../index.js'
+import { apply, collectPortRisks } from '../index.js'
 
 const fixture = (name) => fileURLToPath(new URL(`../examples/vulnerable-app/${name}`, import.meta.url))
 
@@ -29,10 +29,10 @@ const fakeCtx = {
 }
 
 apply(fakeCtx)
-assert.equal(registered.length, 6, '插件应该注册 6 个工具')
+assert.equal(registered.length, 7, '插件应该注册 7 个工具')
 assert.deepEqual(
   registered.map((item) => item.name).sort(),
-  ['asset_inventory', 'asset_scan', 'vuln_fix', 'vuln_lookup', 'vuln_report', 'vuln_scan_manifest'],
+  ['asset_dashboard', 'asset_inventory', 'asset_scan', 'vuln_fix', 'vuln_lookup', 'vuln_report', 'vuln_scan_manifest'],
 )
 console.log('[1] 注册成功：', registered.map((item) => item.name).join(', '))
 
@@ -42,6 +42,7 @@ const reportTool = registered.find((item) => item.name === 'vuln_report')
 const fixTool = registered.find((item) => item.name === 'vuln_fix')
 const assetTool = registered.find((item) => item.name === 'asset_scan')
 const inventoryTool = registered.find((item) => item.name === 'asset_inventory')
+const dashboardTool = registered.find((item) => item.name === 'asset_dashboard')
 
 const VULN_KEYS = [
   'aliases',
@@ -314,6 +315,7 @@ const ASSET_KEYS = [
   'results',
   'risks',
   'scope',
+  'scopeGaps',
   'skipped',
   'startedAt',
   'text',
@@ -389,7 +391,24 @@ const expiredScope = await writeAssetScope('expired.json', {
 })
 await assert.rejects(() => assetTool.execute({ path: expiredScope }), /不在授权有效期/)
 const publicScope = await writeAssetScope('public.json', { assets: [{ target: '8.8.8.8', ports: [53] }] })
-await assert.rejects(() => assetTool.execute({ path: publicScope }), /公网地址/)
+const publicDry = await assetTool.execute({ path: publicScope })
+assert.equal(publicDry.mode, 'dry-run')
+assert.equal(publicDry.plannedHosts, 0, '未授权的公网目标不应计入可扫描目标')
+assert.equal(publicDry.scopeGaps.length, 1, '未授权的公网目标应列入范围缺口')
+assert.equal(publicDry.scopeGaps[0].address, '8.8.8.8')
+assert.equal(publicDry.scopeGaps[0].reason, 'public-not-authorized')
+assert.equal(publicDry.scopeGaps[0].level, 'high')
+assert.ok(publicDry.text.includes('范围缺口'), 'dry-run 正文必须显式提示范围缺口')
+assert.ok(publicDry.text.includes('allowPublic'), 'dry-run 应给出关闭缺口的操作方式')
+const publicAllowedScope = await writeAssetScope('public-allowed.json', {
+  assets: [{ target: '8.8.8.8', name: '已授权公网目标', ports: [53], allowPublic: true }],
+})
+const publicAllowedDry = await assetTool.execute({ path: publicAllowedScope })
+assert.equal(publicAllowedDry.mode, 'dry-run')
+assert.equal(publicAllowedDry.plannedHosts, 1, '资产级 allowPublic=true 应放行公网目标')
+assert.equal(publicAllowedDry.scopeGaps.length, 0)
+assert.ok(publicAllowedDry.warnings.some((item) => item.includes('公网')), '放行公网目标必须有醒目提示')
+assert.equal(assetHits.length, 0, '公网目标 dry-run 不能发包')
 const metadataScope = await writeAssetScope('metadata.json', {
   assets: [{ target: '169.254.169.254', ports: [80] }],
 })
@@ -408,8 +427,9 @@ assert.equal(assetScan.executedChecks, 2)
 assert.equal(assetScan.openPorts, 1)
 assert.equal(assetScan.results.length, 1)
 const local = assetScan.results[0]
-assert.deepEqual(Object.keys(local).sort(), ['address', 'checkedPorts', 'name', 'ports', 'target'])
+assert.deepEqual(Object.keys(local).sort(), ['address', 'checkedPorts', 'isPublic', 'name', 'ports', 'target'])
 assert.equal(local.address, '127.0.0.1')
+assert.equal(local.isPublic, false)
 assert.equal(local.checkedPorts, 2)
 assert.equal(local.ports.length, 1, '只应报告开放端口')
 const openEntry = local.ports[0]
@@ -1100,6 +1120,326 @@ for (const server of [hookAssetServer, hookAssetServer2, hookServer]) {
 console.log(
   '[22] Webhook 通知通过：通用 JSON / 企业微信 / 钉钉加签 / 飞书卡片 / dry-run 与失败降级',
   `（捕获 ${hookCalls.length} 次推送请求）`,
+)
+
+// [23] 范围缺口闭环：未授权公网目标不拖垮其余目标，显式进入风险/报告/卡片/Webhook；公网暴露风险上调；VNC 横幅识别
+const gapScope = await writeAssetScope('scope-gap-023.json', {
+  authorizationRef: 'SELFTEST-GAP-023',
+  assets: [
+    { target: '127.0.0.1', name: '内网自测', ports: [assetOpenPort] },
+    { target: '149.0.0.28', name: '疑似公网主机', ports: [16900] },
+  ],
+})
+const gapDry = await assetTool.execute({ path: gapScope })
+assert.equal(gapDry.mode, 'dry-run')
+assert.equal(gapDry.plannedHosts, 1, '内网目标仍应可规划，不能被单个公网目标拖垮')
+assert.equal(gapDry.scopeGaps.length, 1)
+assert.equal(gapDry.scopeGaps[0].address, '149.0.0.28')
+const gapHookCalls = []
+const gapHookServer = http.createServer((req, res) => {
+  let body = ''
+  req.on('data', (chunk) => {
+    body += chunk
+  })
+  req.on('end', () => {
+    gapHookCalls.push(body)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ errcode: 0 }))
+  })
+})
+await new Promise((resolvePromise) => gapHookServer.listen(0, '127.0.0.1', resolvePromise))
+const gapHookBase = `http://127.0.0.1:${gapHookServer.address().port}`
+const gapCardPath = join(assetDir, 'asset-card-gap-023.html')
+const gapScan = await assetTool.execute({
+  path: gapScope,
+  confirm: 'SELFTEST-GAP-023',
+  output: gapCardPath,
+  webhook: `${gapHookBase}/gap`,
+})
+assert.deepEqual(Object.keys(gapScan).sort(), ASSET_KEYS)
+assert.equal(gapScan.plannedHosts, 1)
+assert.equal(gapScan.executedChecks, 1, '只应扫描内网目标，不能向公网缺口发包')
+assert.equal(gapScan.results.length, 1)
+assert.equal(gapScan.results[0].address, '127.0.0.1')
+assert.equal(gapScan.results[0].isPublic, false)
+assert.equal(gapScan.openPorts, 1)
+assert.equal(gapScan.scopeGaps.length, 1)
+assert.equal(gapScan.scopeGaps[0].address, '149.0.0.28')
+assert.equal(gapScan.scopeGaps[0].reason, 'public-not-authorized')
+const gapRisk = gapScan.risks.find((risk) => risk.category === 'scope')
+assert.ok(gapRisk, '范围缺口必须进入 risks')
+assert.equal(gapRisk.level, 'high')
+assert.equal(gapRisk.address, '149.0.0.28')
+assert.ok(gapScan.text.includes('范围缺口') && gapScan.text.includes('149.0.0.28'))
+assert.equal(gapScan.notification.sent, true, gapScan.notification.error)
+assert.ok(
+  gapScan.notification.reasons.some((reason) => reason.includes('范围缺口')),
+  '范围缺口应触发 Webhook 推送',
+)
+const gapGeneric = JSON.parse(gapHookCalls[0])
+assert.equal(gapGeneric.scopeGaps.length, 1)
+assert.equal(gapGeneric.scopeGaps[0].address, '149.0.0.28')
+const gapCardHtml = await readFile(gapCardPath, 'utf8')
+assert.ok(gapCardHtml.includes('范围缺口'))
+assert.ok(gapCardHtml.includes('149.0.0.28'))
+assert.ok(gapCardHtml.includes('allowPublic'), '卡片应给出关闭范围缺口的操作方式')
+// 全部目标都是公网未授权时：不发包、不写历史快照，但 dry-run 与扫描都显式暴露缺口
+const onlyGapScope = await writeAssetScope('scope-only-gap-023.json', {
+  authorizationRef: 'SELFTEST-GAP-023B',
+  assets: [{ target: '149.0.0.28', ports: [16900] }],
+})
+const onlyGapDry = await assetTool.execute({ path: onlyGapScope })
+assert.equal(onlyGapDry.plannedHosts, 0)
+assert.equal(onlyGapDry.scopeGaps.length, 1)
+const onlyGapScan = await assetTool.execute({ path: onlyGapScope, confirm: 'SELFTEST-GAP-023B', history: true })
+assert.equal(onlyGapScan.mode, 'scanned')
+assert.equal(onlyGapScan.executedChecks, 0)
+assert.equal(onlyGapScan.historyPath, '', '没有可扫描目标时不应写入空快照污染历史')
+assert.equal(onlyGapScan.scopeGaps.length, 1)
+assert.ok(onlyGapScan.risks.some((risk) => risk.category === 'scope'))
+// 公网暴露风险上调（纯函数验证，不发起任何网络请求）
+const vncEntry = {
+  port: 16900,
+  protocol: 'banner',
+  httpStatus: 0,
+  httpServer: '',
+  tlsSubject: '',
+  tlsIssuer: '',
+  tlsValidTo: '',
+  tlsDaysLeft: 0,
+  tlsProtocol: '',
+  tlsCipher: '',
+  missingSecurityHeaders: [],
+  banner: 'RFB 003.008',
+}
+const privateVnc = collectPortRisks({ name: '内网VNC', address: '10.0.0.5', isPublic: false }, vncEntry)
+const publicVnc = collectPortRisks({ name: '公网VNC', address: '149.0.0.28', isPublic: true }, vncEntry)
+assert.equal(privateVnc.find((risk) => risk.category === 'service')?.level, 'high')
+assert.equal(publicVnc.find((risk) => risk.category === 'service')?.level, 'critical')
+assert.ok(publicVnc.find((risk) => risk.category === 'service').title.includes('VNC'))
+const rdpEntry = { ...vncEntry, port: 3389, protocol: 'tcp', banner: '' }
+assert.equal(
+  collectPortRisks({ name: 'x', address: '10.0.0.5', isPublic: false }, rdpEntry).find((risk) => risk.category === 'port')
+    ?.level,
+  'info',
+)
+assert.equal(
+  collectPortRisks({ name: 'x', address: '149.0.0.28', isPublic: true }, rdpEntry).find((risk) => risk.category === 'port')
+    ?.level,
+  'medium',
+)
+const tlsOldEntry = {
+  ...vncEntry,
+  port: 443,
+  protocol: 'https',
+  banner: '',
+  tlsProtocol: 'TLSv1',
+  tlsCipher: 'AES128-SHA',
+}
+const oldTlsRisk = (risks) => risks.find((risk) => risk.category === 'tls' && risk.title.includes('协议'))
+assert.equal(oldTlsRisk(collectPortRisks({ name: 'x', address: '10.0.0.5', isPublic: false }, tlsOldEntry))?.level, 'high')
+assert.equal(
+  oldTlsRisk(collectPortRisks({ name: 'x', address: '149.0.0.28', isPublic: true }, tlsOldEntry))?.level,
+  'critical',
+)
+await new Promise((resolvePromise) => {
+  gapHookServer.close(resolvePromise)
+  gapHookServer.closeAllConnections?.()
+})
+console.log(
+  '[23] 范围缺口闭环与公网风险上调通过：149.0.0.28 缺口进入风险/报告/卡片/Webhook，VNC 公网暴露由 high 升为 critical',
+)
+
+// [24] 趋势看板：多快照汇总、内联 SVG 图表、旧快照兼容、默认输出路径与无快照报错
+const dashPath = join(assetDir, 'trend-dashboard.html')
+const dash = await dashboardTool.execute({ path: assetScope, output: dashPath })
+assert.deepEqual(
+  Object.keys(dash).sort(),
+  [
+    'text',
+    'outputPath',
+    'scope',
+    'authorizedBy',
+    'authorizationRef',
+    'validFrom',
+    'validUntil',
+    'expired',
+    'snapshotCount',
+    'firstScanAt',
+    'lastScanAt',
+    'openPorts',
+    'riskCounts',
+    'eolIssues',
+    'scopeGaps',
+    'historyPath',
+  ].sort(),
+)
+assert.equal(dash.snapshotCount, 3)
+assert.equal(dash.openPorts, 2)
+assert.equal(dash.outputPath, dashPath)
+assert.equal(dash.expired, false)
+assert.ok(dash.historyPath.includes('.vuln-hunter-history'))
+assert.deepEqual(Object.keys(dash.riskCounts).sort(), ['critical', 'high', 'info', 'low', 'medium'])
+assert.ok(dash.text.includes('未发送任何网络请求'))
+const dashHtml = await readFile(dashPath, 'utf8')
+assert.ok(dashHtml.startsWith('<!DOCTYPE html>'))
+assert.ok(dashHtml.includes('开放端口趋势'))
+assert.ok(dashHtml.includes('风险等级趋势'))
+assert.ok(dashHtml.includes('端口生命周期'))
+assert.ok((dashHtml.match(/<svg/g) || []).length >= 2, '看板应包含至少 2 个内联 SVG 图表')
+assert.ok(dashHtml.includes('Jetty(10.0.18)'))
+assert.ok(dashHtml.includes('prefers-color-scheme:dark'), '看板应支持深色模式')
+assert.ok(!/<(?:script|link|img|iframe)\b/i.test(dashHtml), '看板不应包含脚本或外部资源标签')
+assert.ok(!/https?:\/\//i.test(dashHtml), '看板不应引用任何外部地址')
+assert.equal(dashboardTool.output.presentationMeta({}, dash).kind, 'asset-dashboard')
+// 巡检卡片内嵌最近趋势（不再是一次性快照）
+const trendCardPath = join(assetDir, 'asset-card-trend-024.html')
+const trendScan = await assetTool.execute({ path: assetScope, confirm: 'SELFTEST-REF-001', output: trendCardPath })
+assert.equal(trendScan.mode, 'scanned')
+const trendCard = await readFile(trendCardPath, 'utf8')
+assert.ok(trendCard.includes('巡检趋势') && trendCard.includes('<svg'), '巡检卡片应内嵌最近趋势图')
+// 模拟 v0.12 旧快照（没有 summary）：看板仍可生成并标注“早期快照”，同时验证默认输出路径
+const assetHistoryFileNow = join(assetDir, '.vuln-hunter-history', historyFiles[0])
+const rawHistory = JSON.parse(await readFile(assetHistoryFileNow, 'utf8'))
+delete rawHistory.snapshots[0].summary
+await writeFile(assetHistoryFileNow, JSON.stringify(rawHistory, null, 2), 'utf8')
+const dashLegacy = await dashboardTool.execute({ path: assetScope })
+assert.ok(dashLegacy.outputPath.endsWith('scope-dashboard.html'), '省略 output 时应写到清单同目录 <清单名>-dashboard.html')
+assert.equal(dashLegacy.snapshotCount, 4)
+const dashLegacyHtml = await readFile(dashLegacy.outputPath, 'utf8')
+assert.ok(dashLegacyHtml.includes('早期快照'), '旧版本无 summary 的快照应被兼容并标注')
+const emptyDashScope = await writeAssetScope('scope-no-history-024.json', {
+  assets: [{ target: '127.0.0.1', ports: [80] }],
+})
+await assert.rejects(() => dashboardTool.execute({ path: emptyDashScope }), /尚无巡检历史快照/)
+await assert.rejects(() => dashboardTool.execute({ path: assetScope, output: join(assetDir, 'x.txt') }), /\.html/)
+await assert.rejects(() => dashboardTool.execute({ path: '' }), /需要 path 参数/)
+console.log(
+  '[24] 趋势看板通过：',
+  `${dash.snapshotCount} 次快照 / 2 个 SVG 图表 / 旧快照兼容 / 卡片内嵌趋势`,
+)
+
+// [25] 常驻巡检循环、看板联动、定时任务预览与 CLI scope/dashboard 命令
+const watchDir = join(assetDir, 'watch-025')
+await mkdir(watchDir, { recursive: true })
+const watchServer = http.createServer((req, res) => {
+  res.writeHead(200, { Server: 'watch-selftest/1.0' })
+  res.end('ok')
+})
+await new Promise((resolvePromise) => watchServer.listen(0, '127.0.0.1', resolvePromise))
+const watchPort = watchServer.address().port
+const watchScopePath = join(watchDir, 'watch-scope.json')
+await writeFile(
+  watchScopePath,
+  JSON.stringify({
+    ...assetScopeBase,
+    authorizationRef: 'SELFTEST-WATCH-025',
+    assets: [{ target: '127.0.0.1', name: '常驻自测', ports: [watchPort] }],
+  }),
+  'utf8',
+)
+const watchRun = spawnSync(
+  process.execPath,
+  [
+    watchPath,
+    watchScopePath,
+    '--confirm',
+    'SELFTEST-WATCH-025',
+    '--watch',
+    '--every',
+    '1s',
+    '--max-runs',
+    '2',
+    '--json',
+    '--dashboard',
+  ],
+  { encoding: 'utf8', timeout: 60000 },
+)
+assert.equal(watchRun.status, 0, watchRun.stderr)
+const watchRoundLines = watchRun.stdout.split(/\r?\n/).filter((line) => line.trim().startsWith('{'))
+assert.equal(watchRoundLines.length, 2, '常驻 2 轮应输出 2 行 JSON')
+const watchRound1 = JSON.parse(watchRoundLines[0])
+const watchRound2 = JSON.parse(watchRoundLines[1])
+assert.equal(watchRound1.mode, 'scanned')
+assert.equal(watchRound1.openPorts, 1)
+assert.equal(watchRound2.diff.baseline, false, '第二轮应基于第一轮快照做对比')
+assert.ok(watchRound1.dashboardPath && watchRound1.dashboardPath.endsWith('watch-scope-dashboard.html'))
+assert.equal(watchRound2.dashboardPath, watchRound1.dashboardPath)
+const watchDashHtml = await readFile(watchRound2.dashboardPath, 'utf8')
+assert.ok(watchDashHtml.includes('开放端口趋势') && watchDashHtml.includes('2 次'), '常驻每轮应刷新趋势看板')
+// 一次性 CLI 也可带 --dashboard
+const oneShotDash = spawnSync(
+  process.execPath,
+  [watchPath, watchScopePath, '--confirm', 'SELFTEST-WATCH-025', '--dashboard', '--json'],
+  { encoding: 'utf8' },
+)
+assert.equal(oneShotDash.status, 0, oneShotDash.stderr)
+const oneShotDashJson = JSON.parse(oneShotDash.stdout)
+assert.equal(oneShotDashJson.mode, 'scanned')
+assert.ok(oneShotDashJson.dashboardPath && oneShotDashJson.dashboardPath.endsWith('watch-scope-dashboard.html'))
+// 定时任务预览（不真正注册）
+const badEvery = spawnSync(
+  process.execPath,
+  [watchPath, watchScopePath, '--confirm', 'SELFTEST-WATCH-025', '--print-task', '--every', '15x'],
+  { encoding: 'utf8' },
+)
+assert.equal(badEvery.status, 1)
+assert.match(badEvery.stderr, /--every/)
+const taskPreview = spawnSync(
+  process.execPath,
+  [
+    watchPath,
+    watchScopePath,
+    '--confirm',
+    'SELFTEST-WATCH-025',
+    '--print-task',
+    '--every',
+    '15m',
+    '--task-name',
+    'vuln-hunter-selftest-task',
+  ],
+  { encoding: 'utf8' },
+)
+assert.equal(taskPreview.status, 0, taskPreview.stderr)
+assert.ok(taskPreview.stdout.includes('vuln-hunter-selftest-task'))
+assert.ok(taskPreview.stdout.includes(watchScopePath))
+assert.ok(taskPreview.stdout.includes('--confirm') && taskPreview.stdout.includes('--dashboard'))
+if (process.platform === 'win32') {
+  assert.ok(taskPreview.stdout.includes('schtasks'))
+  assert.ok(taskPreview.stdout.includes('/SC MINUTE /MO 15'))
+} else if (process.platform === 'darwin') {
+  assert.ok(taskPreview.stdout.includes('LaunchAgent'))
+} else {
+  assert.ok(taskPreview.stdout.includes('crontab'))
+}
+const noConfirmTask = spawnSync(process.execPath, [watchPath, watchScopePath, '--install-task'], {
+  encoding: 'utf8',
+})
+assert.equal(noConfirmTask.status, 1)
+assert.match(noConfirmTask.stderr, /--confirm/)
+// CLI scope / dashboard 命令
+const cliBinPath = fileURLToPath(new URL('../bin/vuln-hunter.mjs', import.meta.url))
+const scopeCli = spawnSync(process.execPath, [cliBinPath, 'scope', gapScope, '--json'], { encoding: 'utf8' })
+assert.equal(scopeCli.status, 0, scopeCli.stderr)
+const scopeCliJson = JSON.parse(scopeCli.stdout)
+assert.equal(scopeCliJson.plannedHosts, 1)
+assert.equal(scopeCliJson.assets.length, 1)
+assert.equal(scopeCliJson.scopeGaps.length, 1)
+assert.equal(scopeCliJson.scopeGaps[0].address, '149.0.0.28')
+const dashCliOut = join(watchDir, 'cli-dashboard.html')
+const dashCli = spawnSync(process.execPath, [cliBinPath, 'dashboard', watchScopePath, '--output', dashCliOut], {
+  encoding: 'utf8',
+})
+assert.equal(dashCli.status, 0, dashCli.stderr)
+assert.ok(dashCli.stdout.includes('cli-dashboard.html'))
+const dashCliHtml = await readFile(dashCliOut, 'utf8')
+assert.ok(dashCliHtml.includes('开放端口趋势'))
+await new Promise((resolvePromise) => {
+  watchServer.close(resolvePromise)
+  watchServer.closeAllConnections?.()
+})
+console.log(
+  '[25] 常驻巡检与定时任务通过：2 轮循环 / 每轮刷新看板 / 定时任务预览 / CLI scope 与 dashboard',
 )
 
 await new Promise((resolvePromise) => assetServer.close(resolvePromise))
