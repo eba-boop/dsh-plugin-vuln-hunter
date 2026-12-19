@@ -1,0 +1,103 @@
+name: security
+
+# 仓库级安全流水线：
+# - dependency-gate：vuln-hunter 依赖门禁（KEV/HIGH 直接拦截合并）+ SARIF 上传 Code Scanning
+# - code-scan：Semgrep（SAST）、Gitleaks（密钥）、Trivy（文件系统漏洞与配置错误），各自上传 SARIF
+# 说明：examples/ 下是故意包含漏洞的演示项目，Trivy 跳过该目录；Semgrep 也跳过 examples，避免演示代码产生告警噪音。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependency-gate:
+    name: dependency gate (vuln-hunter)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: "vuln-hunter gate (fail on HIGH / CRITICAL / KEV)"
+        run: node bin/vuln-hunter.mjs scan package.json --format sarif --output vuln-hunter.sarif --fail-on high
+
+      - name: Upload vuln-hunter SARIF
+        if: always() && hashFiles('vuln-hunter.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: vuln-hunter.sarif
+          category: vuln-hunter
+
+  code-scan:
+    name: code and secrets (Semgrep + Gitleaks + Trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Semgrep SAST
+        run: |
+          python3 -m venv "$RUNNER_TEMP/semgrep-venv"
+          "$RUNNER_TEMP/semgrep-venv/bin/pip" install --quiet --disable-pip-version-check semgrep==1.190.0
+          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" scan --config p/default --metrics=off --quiet --exclude examples --sarif --output semgrep.sarif .
+
+      - name: Upload Semgrep SARIF
+        if: always() && hashFiles('semgrep.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - name: Gitleaks secret scan
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o "$RUNNER_TEMP/gitleaks.tar.gz"
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks"
+          "$RUNNER_TEMP/gitleaks/gitleaks" detect --source . --no-banner --redact --report-format sarif --report-path gitleaks.sarif --exit-code 0
+
+      - name: Upload Gitleaks SARIF
+        if: always() && hashFiles('gitleaks.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          skip-dirs: examples
+          format: sarif
+          output: trivy.sarif
+          exit-code: "0"
+
+      - name: Upload Trivy SARIF
+        if: always() && hashFiles('trivy.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
