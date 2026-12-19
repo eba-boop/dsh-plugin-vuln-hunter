@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.12.0
+
+- `asset_scan` 与 `scripts/asset-watch.mjs` 新增 **Webhook 通知**：
+  - 自动按域名识别企业微信（`qyapi.weixin.qq.com`）、钉钉（`oapi.dingtalk.com`）、飞书（`open.feishu.cn` / `open.larksuite.com`）机器人，其他地址发送通用 JSON；内网/自建机器人可用 `webhookType` 显式指定格式。
+  - 默认仅在有新增开放端口、指纹/状态变化、TLS 证书 30 天内到期或已过期、EOL 或即将 EOL、高风险项时推送；`webhookAlways=true` 时每次扫描都推送（巡检日报）。
+  - 钉钉与飞书支持“加签”（`webhookSecret` / `--webhook-secret` / `VULN_HUNTER_WEBHOOK_SECRET`），企业微信不支持加签；Webhook 地址也可用 `VULN_HUNTER_WEBHOOK_URL` 环境变量提供。
+  - `asset_scan` 返回新增字段 `notification = { attempted, sent, type, reasons, error }`；dry-run 只校验参数、不发送；推送失败不影响扫描结果与退出码。
+- 仓库级安全流水线 `.github/workflows/security.yml`：`dependency-gate`（vuln-hunter 门禁 + SARIF）与 `code-scan`（Semgrep SAST、Gitleaks 密钥扫描、Trivy 文件系统扫描，各自上传 SARIF 到 Code Scanning）；Action 全部固定到 40 位提交 SHA。
+- 新增 `.github/dependabot.yml`：每周自动检查 `github-actions` 与 `npm` 依赖并提升级 PR（7 天冷却期、分组更新）。
+- `ci.yml` 的 Action 同步固定到提交 SHA 并升级到 checkout v7 / setup-node v7。
+- 自检扩到 22 项（新增 [22] Webhook 通知：通用 JSON、企业微信、钉钉加签、飞书卡片、dry-run 不推送与失败降级）。
+
 ## v0.11.0
 
 - 新增**独立命令行入口** `bin/vuln-hunter.mjs`（`package.json` 的 `bin` 名称为 `vuln-hunter`，零 npm 依赖，Node.js 18+）：`scan`、`report`、`lookup`、`fix`、`inventory`、`selftest`、`version`、`help`。

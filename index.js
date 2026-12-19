@@ -9,7 +9,7 @@
  */
 
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import net from 'node:net'
@@ -1622,8 +1622,9 @@ function httpFingerprint(host, port, useTls, sni = '') {
     let connected = false
     let tlsInfo = null
     const chunks = []
+    // 只读取对端证书与协商参数做资产盘点、不发送敏感数据，因此故意不校验证书链
     const socket = useTls
-      ? tls.connect({
+      ? tls.connect({ // nosemgrep: problem-based-packs.insecure-transport.js-node.bypass-tls-verification.bypass-tls-verification
           host,
           port,
           servername: sni && net.isIP(sni) !== 4 && net.isIP(sni) !== 6 ? sni : undefined,
@@ -3249,6 +3250,273 @@ const ASSET_EOL_SCHEMA = {
   ],
 }
 
+// ---------- Webhook 通知（企业微信 / 钉钉 / 飞书 / 通用 JSON） ----------
+
+const WEBHOOK_TYPES = ['auto', 'wecom', 'dingtalk', 'feishu', 'generic']
+const WEBHOOK_TYPE_LABEL = {
+  wecom: '企业微信机器人',
+  dingtalk: '钉钉机器人',
+  feishu: '飞书机器人',
+  generic: '通用 JSON',
+}
+const WEBHOOK_TIMEOUT_MS = 8000
+
+function emptyAssetNotification() {
+  return { attempted: false, sent: false, type: '', reasons: [], error: '' }
+}
+
+function detectWebhookType(url, requested) {
+  const mode = String(requested ?? 'auto').trim().toLowerCase() || 'auto'
+  if (!WEBHOOK_TYPES.includes(mode)) {
+    throw new Error('webhookType 只支持 auto、wecom、dingtalk、feishu、generic')
+  }
+  if (mode !== 'auto') return mode
+  const host = url.hostname.toLowerCase()
+  if (host === 'qyapi.weixin.qq.com') return 'wecom'
+  if (host === 'oapi.dingtalk.com') return 'dingtalk'
+  if (host === 'open.feishu.cn' || host === 'open.larksuite.com') return 'feishu'
+  return 'generic'
+}
+
+/** 校验 Webhook 参数；只做本地解析，不发任何请求。 */
+function parseWebhookConfig(args) {
+  const rawUrl = String(args?.webhook ?? '').trim()
+  const secret = String(args?.webhookSecret ?? '').trim()
+  if (!rawUrl) {
+    if (secret) throw new Error('webhookSecret 需要与 webhook 一起使用')
+    return null
+  }
+  let url
+  try {
+    url = new URL(rawUrl)
+  } catch {
+    throw new Error('webhook 需要是合法的 http:// 或 https:// URL')
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('webhook 只支持 http:// 或 https:// 地址')
+  }
+  const type = detectWebhookType(url, args?.webhookType)
+  if (secret && type !== 'dingtalk' && type !== 'feishu') {
+    throw new Error('webhookSecret（加签密钥）仅支持钉钉或飞书机器人；企业微信与通用 JSON 请留空')
+  }
+  return { url, type, secret, always: args?.webhookAlways === true }
+}
+
+function truncateBytes(value, maxBytes) {
+  const text = String(value ?? '')
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let out = ''
+  let bytes = 0
+  for (const ch of text) {
+    const size = Buffer.byteLength(ch, 'utf8')
+    if (bytes + size > maxBytes - 3) break
+    out += ch
+    bytes += size
+  }
+  return `${out}…`
+}
+
+/** 判断本次巡检是否有值得推送的变化或风险，返回原因列表（空数组表示无需推送）。 */
+function collectWebhookReasons(result) {
+  const reasons = []
+  const diff = result.diff ?? emptyAssetDiff()
+  if (!diff.baseline) {
+    if (diff.added.length > 0) {
+      reasons.push(
+        `新增开放端口 ${diff.added.length} 个：${diff.added.slice(0, 5).map(describePortRef).join('；')}${diff.added.length > 5 ? ' 等' : ''}`,
+      )
+    }
+    if (diff.changed.length > 0) {
+      reasons.push(
+        `指纹或状态变化 ${diff.changed.length} 个：${diff.changed
+          .slice(0, 5)
+          .map((item) => `${item.name}（${item.address}）:${item.port}（${item.changes.join('，')}）`)
+          .join('；')}${diff.changed.length > 5 ? ' 等' : ''}`,
+      )
+    }
+  }
+  const certAlerts = []
+  for (const item of result.results) {
+    for (const port of item.ports) {
+      if (port.tlsValidTo && port.tlsDaysLeft <= 30) {
+        certAlerts.push(
+          `${item.name}（${item.address}:${port.port}）证书${port.tlsDaysLeft < 0 ? '已过期' : '即将到期'}：${port.tlsValidTo}（剩余 ${port.tlsDaysLeft} 天）`,
+        )
+      }
+    }
+  }
+  if (certAlerts.length > 0) {
+    reasons.push(
+      `TLS 证书提醒 ${certAlerts.length} 个：${certAlerts.slice(0, 5).join('；')}${certAlerts.length > 5 ? ' 等' : ''}`,
+    )
+  }
+  const eolAlerts = (result.eolChecks ?? []).filter((check) => check.status === 'eol' || check.status === 'eol-soon')
+  if (eolAlerts.length > 0) {
+    reasons.push(
+      `生命周期风险 ${eolAlerts.length} 个：${eolAlerts
+        .slice(0, 5)
+        .map(
+          (check) =>
+            `${check.product} ${check.version}（${check.status === 'eol' ? '已停止维护' : '即将停止维护'}${check.eolDate ? ` ${check.eolDate}` : ''}）`,
+        )
+        .join('；')}${eolAlerts.length > 5 ? ' 等' : ''}`,
+    )
+  }
+  const highRisks = (result.risks ?? []).filter((risk) => risk.level === 'high')
+  if (highRisks.length > 0) {
+    reasons.push(
+      `高风险 ${highRisks.length} 项：${highRisks
+        .slice(0, 5)
+        .map((risk) => `${risk.name}（${risk.address}:${risk.port}）${risk.title}`)
+        .join('；')}${highRisks.length > 5 ? ' 等' : ''}`,
+    )
+  }
+  return reasons
+}
+
+function buildWebhookMarkdown(result, reasons, title) {
+  const lines = [
+    `**范围**：${cleanText(result.scope, 80)}`,
+    `**授权编号**：${result.authorizationRef}`,
+    `**时间**：${result.finishedAt}`,
+    `**开放端口**：${result.openPorts} 个${
+      result.diff.added.length > 0 ? `（较上次新增 ${result.diff.added.length} 个）` : ''
+    }`,
+  ]
+  if (reasons.length > 0) {
+    lines.push('', '**需要关注**：')
+    for (const reason of reasons) lines.push(`- ${cleanText(reason, 400)}`)
+  } else {
+    lines.push('', '本次巡检未发现新增端口、指纹变化、证书到期、EOL 或高风险项。')
+  }
+  return truncateBytes(lines.join('\n'), 3200)
+}
+
+function buildGenericWebhookPayload(result, reasons, title, markdown) {
+  const diff = result.diff ?? emptyAssetDiff()
+  return {
+    event: 'asset_scan',
+    title,
+    authorizationRef: result.authorizationRef,
+    scope: result.scope,
+    authorizedBy: result.authorizedBy,
+    finishedAt: result.finishedAt,
+    openPorts: result.openPorts,
+    newPorts: diff.added.map((item) => ({
+      name: item.name,
+      address: item.address,
+      port: item.port,
+      protocol: item.protocol,
+      httpServer: item.httpServer,
+    })),
+    removedPorts: diff.removed.map((item) => ({ name: item.name, address: item.address, port: item.port })),
+    changed: diff.changed.map((item) => ({
+      name: item.name,
+      address: item.address,
+      port: item.port,
+      changes: item.changes,
+    })),
+    risks: result.risks.slice(0, 20).map((risk) => ({
+      name: risk.name,
+      address: risk.address,
+      port: risk.port,
+      category: risk.category,
+      level: risk.level,
+      title: risk.title,
+    })),
+    eol: result.eolChecks
+      .filter((check) => check.status === 'eol' || check.status === 'eol-soon')
+      .map((check) => ({
+        product: check.product,
+        version: check.version,
+        status: check.status,
+        eolDate: check.eolDate,
+      })),
+    reasons,
+    markdown,
+  }
+}
+
+async function pushAssetWebhook(config, result, reasons) {
+  const title = `资产巡检${reasons.length > 0 ? '告警' : '日报'}｜${result.authorizationRef}`
+  const markdown = buildWebhookMarkdown(result, reasons, title)
+  const endpoint = new URL(config.url.toString())
+  let payload
+  if (config.type === 'wecom') {
+    payload = { msgtype: 'markdown', markdown: { content: truncateBytes(`### ${title}\n${markdown}`, 3900) } }
+  } else if (config.type === 'dingtalk') {
+    payload = { msgtype: 'markdown', markdown: { title, text: `### ${title}\n\n${markdown}` } }
+    if (config.secret) {
+      const timestamp = Date.now()
+      const sign = createHmac('sha256', config.secret).update(`${timestamp}\n${config.secret}`).digest('base64')
+      endpoint.searchParams.set('timestamp', String(timestamp))
+      endpoint.searchParams.set('sign', sign)
+    }
+  } else if (config.type === 'feishu') {
+    payload = {
+      msg_type: 'interactive',
+      card: {
+        config: { wide_screen_mode: true },
+        header: {
+          title: { tag: 'plain_text', content: title },
+          template: reasons.length > 0 ? 'red' : 'blue',
+        },
+        elements: [{ tag: 'markdown', content: markdown }],
+      },
+    }
+    if (config.secret) {
+      const timestamp = String(Math.floor(Date.now() / 1000))
+      const sign = createHmac('sha256', `${timestamp}\n${config.secret}`).update('').digest('base64')
+      payload.timestamp = timestamp
+      payload.sign = sign
+    }
+  } else {
+    payload = buildGenericWebhookPayload(result, reasons, title, markdown)
+  }
+  let response
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+    })
+  } catch (error) {
+    const cause = error?.cause?.code ?? error?.name ?? ''
+    throw new Error(`请求失败（${cleanText(`${error?.message ?? error}${cause ? ` / ${cause}` : ''}`, 120)}）`)
+  }
+  const responseText = await response.text().catch(() => '')
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}${responseText ? `：${cleanText(responseText, 120)}` : ''}`)
+  }
+  let data = null
+  try {
+    data = JSON.parse(responseText)
+  } catch {
+    // 通用 Webhook 可能返回非 JSON，HTTP 2xx 即视为成功
+  }
+  if (data && typeof data === 'object') {
+    const code = data.errcode ?? data.code ?? data.StatusCode
+    if (typeof code === 'number' && code !== 0) {
+      const message = data.errmsg ?? data.msg ?? data.StatusMessage ?? ''
+      throw new Error(`平台返回错误码 ${code}${message ? `：${cleanText(message, 120)}` : ''}`)
+    }
+  }
+}
+
+const ASSET_NOTIFICATION_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    attempted: { type: 'boolean' },
+    sent: { type: 'boolean' },
+    type: { type: 'string' },
+    reasons: { type: 'array', items: { type: 'string' } },
+    error: { type: 'string' },
+  },
+  required: ['attempted', 'sent', 'type', 'reasons', 'error'],
+}
+
 const ASSET_RISK_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -3267,7 +3535,7 @@ const ASSET_RISK_SCHEMA = {
 export const assetScanTool = {
   name: 'asset_scan',
   description:
-    '在已获得书面授权的范围内，对登记在授权范围清单（JSON）中的资产做非侵入式盘点：TCP 端口连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头（含安全响应头）与简单服务横幅，识别配置与暴露面风险（旧 TLS 协议/弱加密套件、证书过期/即将到期/自签、缺失 HSTS/CSP 等安全响应头、Redis/MongoDB/Docker API/Elasticsearch/Memcached 等疑似暴露、敏感端口开放），核对 OSV 漏洞与 endoflife.date 生命周期（EOL），可选生成 Markdown 报告或单文件 HTML 巡检卡片（output 以 .html 结尾）。硬性约束：只扫描清单列出的目标与端口；省略 confirm 时仅做 dry-run 预检、不发起任何网络请求；必须传入与清单中 authorizationRef 完全一致的 confirm 才会真正发包；清单需包含授权人、授权编号、有效期；拒绝云元数据/链路本地/组播地址和超出上限的网段；公网目标需在清单中显式 allowPublicTargets=true；单次最多 64 个目标、24 端口/目标、1200 次连接。只做连通性与指纹识别，不做漏洞验证、不发送攻击载荷、不尝试登录或绕过认证、不做目录爆破或压力测试。每次实际扫描会保存历史快照并与上次结果对比（新增开放端口、已关闭端口、指纹/状态变化），还会把识别到的服务指纹版本（映射表覆盖 Jetty、Undertow、Gunicorn、Werkzeug、Twisted Web、CherryPy、Waitress、Tornado、aiohttp、Uvicorn、Daphne、mod_wsgi、Meinheld、WEBrick、Phusion Passenger、Cowboy 等；nginx、Apache、IIS、PHP、OpenSSH、OpenResty、Tomcat/Coyote 等标注为未覆盖）交给 OSV 核对已知漏洞。当用户要求巡检自有资产、盘点开放端口、识别服务指纹、对比新增端口或做定时巡检时调用。',
+    '在已获得书面授权的范围内，对登记在授权范围清单（JSON）中的资产做非侵入式盘点：TCP 端口连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头（含安全响应头）与简单服务横幅，识别配置与暴露面风险（旧 TLS 协议/弱加密套件、证书过期/即将到期/自签、缺失 HSTS/CSP 等安全响应头、Redis/MongoDB/Docker API/Elasticsearch/Memcached 等疑似暴露、敏感端口开放），核对 OSV 漏洞与 endoflife.date 生命周期（EOL），可选生成 Markdown 报告或单文件 HTML 巡检卡片（output 以 .html 结尾）。硬性约束：只扫描清单列出的目标与端口；省略 confirm 时仅做 dry-run 预检、不发起任何网络请求；必须传入与清单中 authorizationRef 完全一致的 confirm 才会真正发包；清单需包含授权人、授权编号、有效期；拒绝云元数据/链路本地/组播地址和超出上限的网段；公网目标需在清单中显式 allowPublicTargets=true；单次最多 64 个目标、24 端口/目标、1200 次连接。只做连通性与指纹识别，不做漏洞验证、不发送攻击载荷、不尝试登录或绕过认证、不做目录爆破或压力测试。每次实际扫描会保存历史快照并与上次结果对比（新增开放端口、已关闭端口、指纹/状态变化），还会把识别到的服务指纹版本（映射表覆盖 Jetty、Undertow、Gunicorn、Werkzeug、Twisted Web、CherryPy、Waitress、Tornado、aiohttp、Uvicorn、Daphne、mod_wsgi、Meinheld、WEBrick、Phusion Passenger、Cowboy 等；nginx、Apache、IIS、PHP、OpenSSH、OpenResty、Tomcat/Coyote 等标注为未覆盖）交给 OSV 核对已知漏洞。当用户要求巡检自有资产、盘点开放端口、识别服务指纹、对比新增端口或做定时巡检时调用。可选把结果推送到 Webhook：按域名自动识别企业微信、钉钉、飞书机器人，其他地址发送通用 JSON；默认仅在有新增开放端口、指纹变化、证书 30 天内到期、EOL 风险或高风险项时推送，也可设为每次都推送（巡检日报）。',
   parameters: {
     type: 'object',
     properties: {
@@ -3289,6 +3557,26 @@ export const assetScanTool = {
         type: 'boolean',
         description:
           '可选，默认 true。是否把本次扫描写入历史快照（授权清单同目录 .vuln-hunter-history/），并与上一次扫描对比新增/关闭端口及指纹变化；设为 false 则不写快照、不做对比',
+      },
+      webhook: {
+        type: 'string',
+        description:
+          '可选。巡检完成后推送的 Webhook 地址（http/https）。按域名自动识别企业微信（qyapi.weixin.qq.com）、钉钉（oapi.dingtalk.com）、飞书（open.feishu.cn）机器人，其他地址发送通用 JSON。仅在 confirm 生效并实际扫描时推送；推送失败不影响扫描结果，错误写入 notification.error',
+      },
+      webhookType: {
+        type: 'string',
+        enum: ['auto', 'wecom', 'dingtalk', 'feishu', 'generic'],
+        description: '可选，默认 auto。强制指定 Webhook 平台格式；本机或内网机器人可用它指定 wecom / dingtalk / feishu / generic',
+      },
+      webhookSecret: {
+        type: 'string',
+        description:
+          '可选。钉钉或飞书机器人开启“加签”时的密钥（只与 webhook 一起使用，不会写入输出）；企业微信与通用 JSON 不支持，请留空',
+      },
+      webhookAlways: {
+        type: 'boolean',
+        description:
+          '可选，默认 false。false 时仅在有新增开放端口、指纹变化、证书 30 天内到期、EOL 风险或高风险项时推送；true 时每次扫描都推送（适合做巡检日报）',
       },
     },
     required: ['path'],
@@ -3371,6 +3659,7 @@ export const assetScanTool = {
         risks: { type: 'array', items: ASSET_RISK_SCHEMA },
         eolChecks: { type: 'array', items: ASSET_EOL_SCHEMA },
         eolUnsupported: { type: 'array', items: { type: 'string' } },
+        notification: ASSET_NOTIFICATION_SCHEMA,
       },
       required: [
         'text',
@@ -3397,6 +3686,7 @@ export const assetScanTool = {
         'risks',
         'eolChecks',
         'eolUnsupported',
+        'notification',
       ],
     },
     render: (_args, value) => [{ type: 'text', text: value.text }],
@@ -3417,6 +3707,7 @@ export const assetScanTool = {
     if (!rawPath) throw new Error('asset_scan 需要 path 参数（授权范围清单 JSON 的路径）')
     const confirm = String(args?.confirm ?? '').trim()
     const outputRaw = String(args?.output ?? '').trim()
+    const webhookConfig = parseWebhookConfig(args)
     if (outputRaw && !confirm) {
       throw new Error('output 仅在确认并实际扫描时写入：请先完成 dry-run 预检并传入 confirm=authorizationRef')
     }
@@ -3443,6 +3734,9 @@ export const assetScanTool = {
       const text =
         `授权预检通过（dry-run，未发送任何网络请求）：范围「${plan.scope}」，授权人 ${plan.authorizedBy}，授权编号 ${plan.authorizationRef}，有效期 ${plan.validFrom} ~ ${plan.validUntil}。` +
         `计划扫描 ${plan.plannedHosts} 个目标、${plan.plannedChecks} 次 TCP 连接：${planLines.join('；')}。` +
+        (webhookConfig
+          ? `已配置 Webhook（${WEBHOOK_TYPE_LABEL[webhookConfig.type]}），dry-run 不会推送，确认扫描后才会发送。`
+          : '') +
         (plan.warnings.length > 0 ? `注意：${plan.warnings.join('；')}。` : '') +
         `请向用户确认后再以 confirm="${plan.authorizationRef}" 调用，届时才会真正发包。`
       return {
@@ -3470,6 +3764,7 @@ export const assetScanTool = {
         risks: [],
         eolChecks: [],
         eolUnsupported: [],
+        notification: emptyAssetNotification(),
       }
     }
     if (confirm !== plan.authorizationRef) {
@@ -3645,6 +3940,7 @@ export const assetScanTool = {
       risks,
       eolChecks,
       eolUnsupported,
+      notification: emptyAssetNotification(),
     }
     if (reportPath) {
       try {
@@ -3655,6 +3951,23 @@ export const assetScanTool = {
       }
       result.outputPath = reportPath
       result.text = `${text}${reportIsHtml ? '巡检卡片已写入' : '报告已写入'}：${reportPath}。`
+    }
+    if (webhookConfig) {
+      const reasons = collectWebhookReasons(result)
+      result.notification = { attempted: false, sent: false, type: webhookConfig.type, reasons, error: '' }
+      if (reasons.length > 0 || webhookConfig.always) {
+        result.notification.attempted = true
+        try {
+          await pushAssetWebhook(webhookConfig, result, reasons)
+          result.notification.sent = true
+          result.text = `${result.text}Webhook 已推送（${WEBHOOK_TYPE_LABEL[webhookConfig.type]}）。`
+        } catch (error) {
+          result.notification.error = cleanText(error?.message ?? String(error), 160)
+          result.text = `${result.text}Webhook 推送失败（${result.notification.error}）；扫描结果不受影响。`
+        }
+      } else {
+        result.text = `${result.text}Webhook 已配置（${WEBHOOK_TYPE_LABEL[webhookConfig.type]}），本次无新增端口、指纹变化、证书到期、EOL 或高风险项，未推送。`
+      }
     }
     return result
   },

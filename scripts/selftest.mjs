@@ -306,6 +306,7 @@ const ASSET_KEYS = [
   'finishedAt',
   'historyPath',
   'mode',
+  'notification',
   'openPorts',
   'outputPath',
   'plannedChecks',
@@ -918,6 +919,187 @@ console.log(
   '[21] 独立 CLI 与 CI 门禁通过：SARIF 结果',
   sarif.runs[0].results.length,
   '条；KEV 门禁忽略前/后/过期 = 2 → 0 → 2',
+)
+
+// [22] Webhook 通知：企业微信 / 钉钉 / 飞书 / 通用 JSON、触发条件与失败降级
+const hookCalls = []
+const hookServer = http.createServer((req, res) => {
+  let body = ''
+  req.on('data', (chunk) => {
+    body += chunk
+  })
+  req.on('end', () => {
+    hookCalls.push({ url: req.url, body })
+    res.writeHead(200, { 'content-type': 'application/json' })
+    if (req.url.startsWith('/fail')) {
+      res.end(JSON.stringify({ errcode: 93000, errmsg: 'simulated failure' }))
+    } else {
+      res.end(JSON.stringify({ errcode: 0, errmsg: 'ok' }))
+    }
+  })
+})
+await new Promise((resolvePromise) => hookServer.listen(0, '127.0.0.1', resolvePromise))
+const hookBase = `http://127.0.0.1:${hookServer.address().port}`
+
+const hookAssetServer = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' })
+  res.end('ok')
+})
+await new Promise((resolvePromise) => hookAssetServer.listen(0, '127.0.0.1', resolvePromise))
+const hookPort = hookAssetServer.address().port
+const hookProbe = net.createServer()
+await new Promise((resolvePromise) => hookProbe.listen(0, '127.0.0.1', resolvePromise))
+const hookClosedPort = hookProbe.address().port
+await new Promise((resolvePromise) => hookProbe.close(resolvePromise))
+
+const hookScope = await writeAssetScope('scope-hook.json', {
+  authorizationRef: 'SELFTEST-HOOK-022',
+  assets: [{ target: '127.0.0.1', name: 'Webhook自测', ports: [hookPort, hookClosedPort] }],
+})
+await assert.rejects(
+  () => assetTool.execute({ path: hookScope, confirm: 'SELFTEST-HOOK-022', webhook: 'ftp://127.0.0.1/x' }),
+  /http/,
+)
+await assert.rejects(
+  () =>
+    assetTool.execute({
+      path: hookScope,
+      confirm: 'SELFTEST-HOOK-022',
+      webhook: `${hookBase}/x`,
+      webhookType: 'wecom',
+      webhookSecret: 's',
+    }),
+  /仅支持钉钉或飞书/,
+)
+const hookDry = await assetTool.execute({ path: hookScope, webhook: `${hookBase}/dry` })
+assert.equal(hookDry.mode, 'dry-run')
+assert.ok(hookDry.text.includes('dry-run 不会推送'))
+assert.deepEqual(hookDry.notification, { attempted: false, sent: false, type: '', reasons: [], error: '' })
+assert.deepEqual(Object.keys(hookDry.notification).sort(), ['attempted', 'error', 'reasons', 'sent', 'type'])
+assert.equal(hookCalls.length, 0, 'dry-run 不应推送 Webhook')
+
+const hookBaseline = await assetTool.execute({
+  path: hookScope,
+  confirm: 'SELFTEST-HOOK-022',
+  webhook: `${hookBase}/baseline`,
+})
+assert.deepEqual(Object.keys(hookBaseline).sort(), ASSET_KEYS)
+assert.equal(hookBaseline.diff.baseline, true)
+assert.equal(hookBaseline.notification.attempted, false, '首次基线无新增/风险项时不应推送')
+assert.equal(hookBaseline.notification.type, 'generic')
+assert.ok(hookBaseline.text.includes('未推送'))
+assert.equal(hookCalls.length, 0)
+
+const hookAssetServer2 = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' })
+  res.end('ok')
+})
+await new Promise((resolvePromise) => hookAssetServer2.listen(0, '127.0.0.1', resolvePromise))
+const hookPort2 = hookAssetServer2.address().port
+await writeAssetScope('scope-hook.json', {
+  authorizationRef: 'SELFTEST-HOOK-022',
+  assets: [{ target: '127.0.0.1', name: 'Webhook自测', ports: [hookPort, hookPort2, hookClosedPort] }],
+})
+const hookScan = await assetTool.execute({
+  path: hookScope,
+  confirm: 'SELFTEST-HOOK-022',
+  webhook: `${hookBase}/new-port`,
+})
+assert.equal(hookScan.notification.attempted, true)
+assert.equal(hookScan.notification.sent, true, hookScan.notification.error)
+assert.equal(hookScan.notification.type, 'generic')
+assert.equal(hookScan.notification.error, '')
+assert.ok(hookScan.notification.reasons.some((reason) => reason.includes('新增开放端口')))
+assert.ok(hookScan.text.includes('Webhook 已推送'))
+assert.equal(hookCalls.length, 1)
+const hookGeneric = JSON.parse(hookCalls[0].body)
+assert.equal(hookGeneric.event, 'asset_scan')
+assert.equal(hookGeneric.authorizationRef, 'SELFTEST-HOOK-022')
+assert.equal(hookGeneric.newPorts.length, 1)
+assert.equal(hookGeneric.newPorts[0].port, hookPort2)
+assert.ok(hookGeneric.reasons.some((reason) => reason.includes('新增开放端口')))
+assert.ok(hookGeneric.markdown.includes('需要关注'))
+
+const hookWecom = await assetTool.execute({
+  path: hookScope,
+  confirm: 'SELFTEST-HOOK-022',
+  history: false,
+  webhook: `${hookBase}/wecom`,
+  webhookType: 'wecom',
+  webhookAlways: true,
+})
+assert.equal(hookWecom.notification.sent, true, hookWecom.notification.error)
+assert.equal(hookWecom.notification.type, 'wecom')
+const hookWecomBody = JSON.parse(hookCalls[hookCalls.length - 1].body)
+assert.equal(hookWecomBody.msgtype, 'markdown')
+assert.ok(hookWecomBody.markdown.content.includes('资产巡检日报'))
+assert.ok(Buffer.byteLength(hookWecomBody.markdown.content, 'utf8') <= 4096)
+
+const hookDing = await assetTool.execute({
+  path: hookScope,
+  confirm: 'SELFTEST-HOOK-022',
+  history: false,
+  webhook: `${hookBase}/ding?access_token=test`,
+  webhookType: 'dingtalk',
+  webhookSecret: 'SECselftest',
+  webhookAlways: true,
+})
+assert.equal(hookDing.notification.sent, true, hookDing.notification.error)
+assert.equal(hookDing.notification.type, 'dingtalk')
+const hookDingCall = hookCalls[hookCalls.length - 1]
+const hookDingUrl = new URL(hookDingCall.url, hookBase)
+assert.ok(hookDingUrl.searchParams.get('timestamp'), '钉钉加签应带 timestamp')
+assert.ok(hookDingUrl.searchParams.get('sign'), '钉钉加签应带 sign')
+assert.equal(hookDingUrl.searchParams.get('access_token'), 'test')
+const hookDingBody = JSON.parse(hookDingCall.body)
+assert.equal(hookDingBody.msgtype, 'markdown')
+assert.ok(hookDingBody.markdown.title.startsWith('资产巡检'))
+
+const hookFeishu = await assetTool.execute({
+  path: hookScope,
+  confirm: 'SELFTEST-HOOK-022',
+  history: false,
+  webhook: `${hookBase}/feishu`,
+  webhookType: 'feishu',
+  webhookSecret: 'SECselftest',
+  webhookAlways: true,
+})
+assert.equal(hookFeishu.notification.sent, true, hookFeishu.notification.error)
+const hookFeishuBody = JSON.parse(hookCalls[hookCalls.length - 1].body)
+assert.equal(hookFeishuBody.msg_type, 'interactive')
+assert.ok(hookFeishuBody.timestamp && hookFeishuBody.sign, '飞书加签应带 timestamp 与 sign')
+assert.ok(hookFeishuBody.card.elements[0].content.length > 0)
+
+const hookFail = await assetTool.execute({
+  path: hookScope,
+  confirm: 'SELFTEST-HOOK-022',
+  history: false,
+  webhook: `${hookBase}/fail`,
+  webhookAlways: true,
+})
+assert.equal(hookFail.notification.attempted, true)
+assert.equal(hookFail.notification.sent, false)
+assert.match(hookFail.notification.error, /错误码 93000/)
+assert.ok(hookFail.text.includes('Webhook 推送失败'))
+assert.equal(hookFail.openPorts, 2, 'Webhook 失败不应影响扫描结果')
+
+const watchPath = fileURLToPath(new URL('./asset-watch.mjs', import.meta.url))
+const watchBad = spawnSync(
+  process.execPath,
+  [watchPath, hookScope, '--confirm', 'SELFTEST-HOOK-022', '--webhook', 'ftp://bad'],
+  { encoding: 'utf8' },
+)
+assert.equal(watchBad.status, 1)
+assert.match(watchBad.stderr, /webhook/)
+for (const server of [hookAssetServer, hookAssetServer2, hookServer]) {
+  await new Promise((resolvePromise) => {
+    server.close(resolvePromise)
+    server.closeAllConnections?.()
+  })
+}
+console.log(
+  '[22] Webhook 通知通过：通用 JSON / 企业微信 / 钉钉加签 / 飞书卡片 / dry-run 与失败降级',
+  `（捕获 ${hookCalls.length} 次推送请求）`,
 )
 
 await new Promise((resolvePromise) => assetServer.close(resolvePromise))
