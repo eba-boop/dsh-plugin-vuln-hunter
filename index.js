@@ -1623,15 +1623,14 @@ function httpFingerprint(host, port, useTls, sni = '') {
     let tlsInfo = null
     const chunks = []
     // 只读取对端证书与协商参数做资产盘点、不发送敏感数据，因此故意不校验证书链
-    const socket = useTls
-      ? tls.connect({ // nosemgrep: problem-based-packs.insecure-transport.js-node.bypass-tls-verification.bypass-tls-verification
-          host,
-          port,
-          servername: sni && net.isIP(sni) !== 4 && net.isIP(sni) !== 6 ? sni : undefined,
-          rejectUnauthorized: false,
-          minVersion: 'TLSv1',
-        })
-      : net.connect({ host, port })
+    // nosemgrep: problem-based-packs.insecure-transport.js-node.bypass-tls-verification.bypass-tls-verification
+    const socket = useTls ? tls.connect({
+      host,
+      port,
+      servername: sni && net.isIP(sni) !== 4 && net.isIP(sni) !== 6 ? sni : undefined,
+      rejectUnauthorized: false,
+      minVersion: 'TLSv1',
+    }) : net.connect({ host, port })
     const finish = (value) => {
       if (settled) return
       settled = true
