@@ -4,10 +4,11 @@
  */
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { copyFile, mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { apply } from '../index.js'
 
@@ -814,6 +815,110 @@ await closeRedisLike()
 await closeMongoLike()
 await closeSshLike()
 console.log('[20] 配置与暴露面风险与 EOL 核对通过：', scan20.text.slice(0, 110) + '…')
+
+// [21] 独立 CLI 与 CI 门禁：SARIF、--fail-on 退出码、忽略清单生效与过期恢复
+const cliDir = await mkdtemp(join(tmpdir(), 'vuln-cli-'))
+const cliPath = fileURLToPath(new URL('../bin/vuln-hunter.mjs', import.meta.url))
+const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
+const runCli = (args) => spawnSync(process.execPath, [cliPath, ...args], { encoding: 'utf8', cwd: pluginRoot })
+const pkgVersion = JSON.parse(await readFile(join(pluginRoot, 'package.json'), 'utf8')).version
+
+const cliVersion = runCli(['--version'])
+assert.equal(cliVersion.status, 0, cliVersion.stderr)
+assert.equal(cliVersion.stdout.trim(), pkgVersion, '--version 应与 package.json 一致')
+
+// SARIF + 门禁：演示清单有 1 条 KEV，--fail-on kev 应退出码 2
+const sarifPath = join(cliDir, 'demo.sarif')
+const cliSarif = runCli(['scan', fixture('package.json'), '--format', 'sarif', '--output', sarifPath, '--fail-on', 'kev'])
+assert.equal(cliSarif.status, 2, `CLI SARIF 门禁应返回 2，实际 ${cliSarif.status}：${cliSarif.stderr}`)
+assert.match(cliSarif.stderr, /门禁.*未通过/)
+const sarif = JSON.parse(await readFile(sarifPath, 'utf8'))
+assert.equal(sarif.version, '2.1.0')
+assert.equal(sarif.runs[0].tool.driver.name, 'vuln-hunter')
+assert.equal(sarif.runs[0].tool.driver.version, pkgVersion)
+assert.ok(sarif.runs[0].results.length >= 30)
+assert.ok(sarif.runs[0].tool.driver.rules.length >= 1)
+assert.ok(sarif.runs[0].results.some((item) => item.level === 'error'))
+assert.ok(
+  sarif.runs[0].results.every(
+    (item) => item.locations[0].physicalLocation.artifactLocation.uri === 'examples/vulnerable-app/package.json',
+  ),
+  'SARIF 位置应为仓库相对路径',
+)
+assert.ok(
+  sarif.runs[0].results.every((item) => item.partialFingerprints['vulnHunter/v1'].length === 32),
+  'SARIF 应带稳定指纹',
+)
+
+// JSON + 忽略清单：忽略所有 KEV 编号后门禁通过
+const cliJson = runCli(['scan', fixture('package.json'), '--format', 'json', '--no-ignore'])
+assert.equal(cliJson.status, 0, cliJson.stderr)
+const scanJson = JSON.parse(cliJson.stdout)
+assert.equal(scanJson.gate, null)
+assert.ok(scanJson.vulnerable.length >= 5)
+const kevIds = [
+  ...new Set(scanJson.vulnerable.flatMap((item) => item.vulns.filter((vuln) => vuln.inKev).map((vuln) => vuln.id))),
+]
+assert.ok(kevIds.length >= 1, '演示清单应包含 KEV 漏洞')
+const ignoreActive = join(cliDir, 'ignore-active.json')
+await writeFile(
+  ignoreActive,
+  JSON.stringify({ ignore: kevIds.map((id) => ({ id, reason: '自检忽略', expires: '2099-12-31' })) }),
+  'utf8',
+)
+const cliIgnored = runCli(['scan', fixture('package.json'), '--format', 'json', '--ignore', ignoreActive, '--fail-on', 'kev'])
+assert.equal(cliIgnored.status, 0, cliIgnored.stderr)
+const ignoredJson = JSON.parse(cliIgnored.stdout)
+assert.equal(ignoredJson.gate.passed, true)
+assert.equal(ignoredJson.ignored.length, kevIds.length)
+
+// 忽略条目过期后自动恢复门禁
+const ignoreExpired = join(cliDir, 'ignore-expired.json')
+await writeFile(
+  ignoreExpired,
+  JSON.stringify({ ignore: kevIds.map((id) => ({ id, reason: '自检已过期', expires: '2000-01-01' })) }),
+  'utf8',
+)
+const cliExpired = runCli([
+  'scan',
+  fixture('package.json'),
+  '--format',
+  'json',
+  '--ignore',
+  ignoreExpired,
+  '--fail-on',
+  'kev',
+])
+assert.equal(cliExpired.status, 2, cliExpired.stderr)
+const expiredJson = JSON.parse(cliExpired.stdout)
+assert.equal(expiredJson.gate.passed, false)
+assert.equal(expiredJson.expiredIgnores.length, kevIds.length)
+assert.equal(expiredJson.ignored.length, 0)
+assert.match(cliExpired.stderr, /已过期/)
+
+// Markdown 报告：忽略段 + 忽略条目；零依赖清单门禁通过
+const reportMd = join(cliDir, 'cli-report.md')
+const cliReport = runCli(['report', fixture('package.json'), '--ignore', ignoreActive, '--output', reportMd])
+assert.equal(cliReport.status, 0, cliReport.stderr)
+const cliReportText = await readFile(reportMd, 'utf8')
+assert.ok(cliReportText.includes('## 已忽略的漏洞（忽略清单）'))
+assert.ok(cliReportText.includes('自检忽略'))
+const cliPass = runCli(['scan', join(pluginRoot, 'package.json'), '--fail-on', 'high'])
+assert.equal(cliPass.status, 0, cliPass.stderr)
+
+// 参数错误退出码 1；lookup 输出 JSON
+assert.equal(runCli(['scan', fixture('package.json'), '--format', 'xml']).status, 1)
+assert.equal(runCli(['bogus']).status, 1)
+const cliLookup = runCli(['lookup', 'npm', 'lodash', '4.17.20', '--format', 'json'])
+assert.equal(cliLookup.status, 0, cliLookup.stderr)
+const lookupJson = JSON.parse(cliLookup.stdout)
+assert.ok(lookupJson.vulns.length >= 1)
+await rm(cliDir, { recursive: true, force: true })
+console.log(
+  '[21] 独立 CLI 与 CI 门禁通过：SARIF 结果',
+  sarif.runs[0].results.length,
+  '条；KEV 门禁忽略前/后/过期 = 2 → 0 → 2',
+)
 
 await new Promise((resolvePromise) => assetServer.close(resolvePromise))
 await new Promise((resolvePromise) => assetServer2.close(resolvePromise))

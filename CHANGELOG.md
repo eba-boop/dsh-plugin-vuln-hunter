@@ -1,5 +1,15 @@
 # 更新日志
 
+## v0.11.0
+
+- 新增**独立命令行入口** `bin/vuln-hunter.mjs`（`package.json` 的 `bin` 名称为 `vuln-hunter`，零 npm 依赖，Node.js 18+）：`scan`、`report`、`lookup`、`fix`、`inventory`、`selftest`、`version`、`help`。
+- `scan` 支持 `--format text|json|md|sarif`、`--output`、`--fail-on kev|critical|high|medium|low|any`（CI 门禁）、`--ignore` / `--no-ignore`；清单参数可以是目录（自动选择 `package-lock.json` / `npm-shrinkwrap.json` / `package.json` / `requirements.txt`）。
+- 新增 **SARIF 2.1.0** 输出：每条漏洞带规则、等级（KEV/高危为 error）、仓库相对路径、稳定指纹与修复版本，可上传 GitHub Code Scanning。
+- 新增**忽略清单** `.vuln-hunter-ignore.json`（编号/CVE/别名、原因、到期日；过期自动恢复告警）。
+- 退出码约定：`0` 成功 / 门禁通过，`1` 执行失败或参数错误，`2` 门禁未通过。
+- 工程化：`package.json` 增加 `bin`、`scripts`（`npm test`）、`engines`；新增 `.gitattributes`（LF 统一换行）；CI 升级为 `.github/workflows/ci.yml`（21 项自检 + CLI 冒烟 + SARIF 与门禁断言）；`index.js` 额外导出 `runScan` 与 `buildMarkdown` 供 CLI 复用（不改变 dsh 工具行为）。
+- 自检扩到 21 项（新增 [21] 独立 CLI 与 CI 门禁）。
+
 ## v0.10.0
 
 - `asset_scan` 新增**配置与暴露面风险识别**（`risks`）：TLS 协商协议/弱套件、证书过期与到期提醒/自签、缺失安全响应头（CSP、HSTS、X-Frame-Options 等）、疑似高危服务暴露（Redis/MongoDB/Docker Remote API/Elasticsearch/Memcached 仅凭横幅与响应头识别）、敏感端口提示。

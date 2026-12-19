@@ -667,7 +667,7 @@ export const vulnScanManifestTool = {
   },
 }
 
-async function runScan(rawPathArg, signal) {
+export async function runScan(rawPathArg, signal) {
   const rawPath = String(rawPathArg ?? '').trim()
   if (!rawPath) {
     throw new Error('需要 path 参数（依赖清单文件的路径）')
@@ -770,7 +770,7 @@ function depFixList(item) {
   )
 }
 
-function buildMarkdown(scan) {
+export function buildMarkdown(scan) {
   const lines = []
   const generatedAt = new Date()
   const totalVulns = scan.vulnerable.reduce((sum, item) => sum + item.vulns.length, 0)

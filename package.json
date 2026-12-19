@@ -1,27 +1,44 @@
 {
   "name": "dsh-plugin-vuln-hunter",
-  "version": "0.10.0",
-  "description": "DeepSeek Harness 插件：查询 OSV/EPSS/KEV 漏洞情报并排风险优先级，支持依赖清单与 lockfile 扫描、Markdown 报告、确认后的安全修复，以及授权范围内的非侵入式资产盘点（历史快照对比、16 类中间件指纹 OSV 核对、TLS/证书/安全响应头/危险服务暴露风险识别、endoflife.date EOL 核对、HTML 巡检卡片、资产清单导出）。",
+  "version": "0.11.0",
+  "description": "DeepSeek Harness 插件与独立 CLI：查询 OSV/EPSS/KEV 漏洞情报并排风险优先级，扫描依赖清单与 lockfile、生成 Markdown 报告、确认后的安全修复，以及授权范围内的非侵入式资产盘点（指纹 OSV 核对、TLS/证书/安全响应头/危险服务暴露风险、endoflife.date EOL 核对、HTML 巡检卡片、资产台账导出）。提供独立命令行入口与 CI 门禁（SARIF / --fail-on）。",
   "type": "module",
   "main": "index.js",
+  "bin": {
+    "vuln-hunter": "./bin/vuln-hunter.mjs",
+    "dsh-plugin-vuln-hunter": "./bin/vuln-hunter.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
+    "bin",
     "index.js",
     "cordis.patch.yml",
     "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
     "scripts"
   ],
+  "scripts": {
+    "test": "node scripts/selftest.mjs",
+    "selftest": "node scripts/selftest.mjs",
+    "scan": "node bin/vuln-hunter.mjs scan"
+  },
+  "engines": {
+    "node": ">=18"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
     "security",
     "osv",
-    "vulnerability"
+    "vulnerability",
+    "sarif",
+    "cli"
   ],
   "license": "MIT",
   "dsh": {

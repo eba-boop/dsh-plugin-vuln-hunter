@@ -12,17 +12,17 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
    - `git clone https://github.com/eba-boop/dsh-plugin-vuln-hunter.git`
    - 或在仓库页面 **Code → Download ZIP** 后解压到任意目录（目录路径建议不含空格和中文）
 2. 打开 DeepSeek Harness → 侧栏「插件」→「添加插件」→ 填入插件目录的**绝对路径**（含 `package.json` 和 `index.js` 的那一层）→ 保存并启用。
-3. 可选自检（应输出 20 项全部通过，需要联网访问 OSV / EPSS / endoflife.date）：
+3. 可选自检（应输出 21 项全部通过，需要联网访问 OSV / EPSS / KEV / endoflife.date）：
    ```bash
    node scripts/selftest.mjs
    ```
-4. 在对话里让模型调用 `vuln_lookup` / `vuln_scan_manifest` / `asset_scan` 等工具即可。
+4. 在对话里让模型调用 `vuln_lookup` / `vuln_scan_manifest` / `asset_scan` 等工具即可；不想装 dsh 也可以在终端直接用[独立 CLI](#命令行cli与-ci-门禁)。
 
 ### 更新到新版本
 
 - `git clone` 方式：进入插件目录执行 `git pull`，然后在 dsh「插件」页把本插件**停用再启用**（或重启 dsh）。
 - 覆盖 ZIP 方式：把新版本文件覆盖到原目录（不要删 `node_modules` 之类项目文件，本插件本身不产生运行数据；授权清单和历史快照 `.vuln-hunter-history/` 请自行保留），再停用启用。
-- 查看当前版本：`package.json` 的 `version` 字段，或仓库的 Releases / Tags 页面。
+- 查看当前版本：`package.json` 的 `version` 字段、`node bin/vuln-hunter.mjs --version`，或仓库的 Releases / Tags 页面与 `CHANGELOG.md`。
 - 更新前可先跑 `node scripts/selftest.mjs` 确认本机环境与新版本兼容。
 
 ## 提供的工具
@@ -127,17 +127,88 @@ schtasks /Create /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 09:00 /TN "VulnHunter-Ass
 
 排序规则：**在 KEV 中 > 严重度 > EPSS > 编号**。每个漏洞附加字段：`cves`、`epss`、`epssPercentile`、`inKev`。某项数据取不到时保持为空字符串 / `false`，不会让整个查询失败。
 
-## 安装与更新
+## 命令行（CLI）与 CI 门禁
 
-在 dsh 桌面端侧栏打开「插件」→「添加插件」，填入本目录的绝对路径，安装完成后点「立即启用」。
+不装 dsh 也能用：`bin/vuln-hunter.mjs` 是独立命令行入口，零 npm 依赖，Node.js 18+ 直接运行（`git clone` 后在插件目录执行）：
 
-修改本目录代码后，需要在插件页把本插件停用再启用，或重启 DeepSeek Harness 使其重新加载。
+```bash
+node bin/vuln-hunter.mjs --help
+node bin/vuln-hunter.mjs scan package-lock.json --fail-on high        # 扫描并做门禁
+node bin/vuln-hunter.mjs scan . --format sarif --output vuln-hunter.sarif --fail-on kev
+node bin/vuln-hunter.mjs report package.json --output vuln-report.md
+node bin/vuln-hunter.mjs lookup npm lodash 4.17.20 --format json
+node bin/vuln-hunter.mjs fix package.json                             # dry-run 修复方案
+node bin/vuln-hunter.mjs fix package.json --apply --install           # 确认后执行
+node bin/vuln-hunter.mjs inventory examples/authorized-scope.local-demo.json --format csv --output assets.csv
+node bin/vuln-hunter.mjs selftest
+```
+
+> 如果在项目里用 `npm install github:eba-boop/dsh-plugin-vuln-hunter` 安装，或 `npm link` 本目录，也可以直接用 `vuln-hunter <命令>`；在别的仓库里临时用可写 `npx --yes github:eba-boop/dsh-plugin-vuln-hunter scan package-lock.json --fail-on high`。npm 包只包含运行所需文件（约 9 个文件、78 KB），不含 `examples/` 自检夹具；要跑 `selftest` 请在 `git clone` 的完整仓库目录中执行。
+
+- `scan <清单|目录>`：`<清单>` 可以是文件，也可以是目录（按 `package-lock.json` → `npm-shrinkwrap.json` → `package.json` → `requirements.txt` 顺序自动选择）。`--format text|json|md|sarif` 选输出格式（默认 `text`），`--output <文件>` 写文件，`--fail-on` 做门禁，`--ignore` / `--no-ignore` 控制忽略清单。
+- `report <清单>`：生成 Markdown 报告（默认写到清单同目录 `vuln-report-时间戳.md`，`--output` 指定路径，需以 `.md` 结尾），支持与 `scan` 相同的 `--fail-on` / `--ignore` / `--no-ignore`。
+- `lookup <生态> <包> <版本>`：单组件查询，`--format text|json`。
+- `fix <清单>`：默认 dry-run；`--apply` 才改写清单（先备份 `.bak-时间戳`）；`--install` 仅 npm 且需配合 `--apply`；`--json` 输出结构化结果。
+- `inventory <授权清单>`：导出资产台账（`csv` 默认 / `json` / `md`），不发起任何网络请求。
+- `selftest`：运行 21 项自检（额外参数原样透传给 `scripts/selftest.mjs`）。
+
+### 门禁 `--fail-on` 与退出码
+
+`--fail-on` 取值：`kev`（仅 CISA KEV 已利用漏洞）、`critical`、`high`、`medium`、`low`（不低于该严重度的漏洞）、`any`（任意漏洞）。忽略清单生效后仍有漏洞命中时，进程退出码为 **2**；未命中为 **0**；参数错误或执行失败为 **1**。门禁结论同时写入 stderr，并在文本 / Markdown 输出中追加一行结论。
+
+### 忽略清单（.vuln-hunter-ignore.json）
+
+默认自动读取清单同目录的 `.vuln-hunter-ignore.json`（`--ignore <文件>` 指定其他路径，`--no-ignore` 关闭）：
+
+```json
+{
+  "ignore": [
+    { "id": "GHSA-jpcq-cgw6-v4j6", "reason": "仅内网演示工具使用，已评估不可达", "expires": "2027-01-31" },
+    "CVE-2021-23337"
+  ]
+}
+```
+
+- `id` 可写 GHSA/OSV 编号、CVE 或别名；`reason` 为忽略原因；`expires` 可选（`YYYY-MM-DD`），**到期后自动恢复告警/门禁**，并在 stderr 提示“已过期（已恢复生效）”。
+- 也支持直接写字符串数组 `["GHSA-...", "CVE-..."]`。
+- 被忽略的漏洞不计入门禁；JSON 输出保留在 `ignored` 与 `expiredIgnores`，文本输出追加“已按忽略清单忽略 N 条漏洞”，Markdown 报告新增「已忽略的漏洞（忽略清单）」章节；SARIF 只输出未忽略的问题，避免 Code Scanning 重复告警。
+
+### 在 GitHub Actions 里做依赖门禁
+
+本仓库的 `.github/workflows/ci.yml` 会自动运行 21 项自检和 CLI 冒烟测试（含 SARIF 生成与门禁退出码断言）。在自己的项目里接入示例（把本插件仓库放在 `tools/dsh-plugin-vuln-hunter` 子目录，或用 `npx`）：
+
+```yaml
+name: dependency-gate
+on: [push, pull_request]
+permissions:
+  contents: read
+  security-events: write   # 上传 SARIF 到 Code Scanning 需要
+jobs:
+  vuln-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Scan & gate
+        run: node tools/dsh-plugin-vuln-hunter/bin/vuln-hunter.mjs scan package-lock.json --format sarif --output vuln-hunter.sarif --fail-on high
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: vuln-hunter.sarif
+```
+
+门禁步骤失败（退出码 2）会让 PR 检查变红并在日志里列出命中条目；`if: always()` 保证即使门禁失败也把 SARIF 结果上传到 Security → Code scanning，在 PR 的 Files changed 里直接看到漏洞位置与修复版本。私有仓库上传 SARIF 需要启用 GitHub Advanced Security。`--fail-on` 建议从 `high` 起步，把 `--fail-on kev` 作为最严格的一档。
 
 ## 自检
 
 ```bash
 node scripts/selftest.mjs
 ```
+
+共 21 项：6 个工具注册与调用、OSV/EPSS/KEV 真实查询、清单与 lockfile 扫描、报告、修复 dry-run/apply、授权扫描预检/拒绝越界/真实探测、快照对比、资产导出、指纹与 HTML 卡片、配置暴露面风险与 EOL 核对、独立 CLI 与 CI 门禁（SARIF / `--fail-on` / 忽略清单生效与过期恢复）。
 
 ## 边界
 

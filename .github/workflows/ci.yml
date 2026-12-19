@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selftest-and-cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run plugin selftest (needs public internet: OSV / EPSS / KEV / endoflife.date)
+        run: node scripts/selftest.mjs
+
+      - name: CLI smoke test - scan with gate (pass case: plugin itself has zero deps)
+        run: node bin/vuln-hunter.mjs scan package.json --fail-on high
+
+      - name: CLI smoke test - SARIF + gate (fail case expects exit code 2)
+        run: |
+          set +e
+          node bin/vuln-hunter.mjs scan examples/vulnerable-app/package.json \
+            --format sarif --output "$RUNNER_TEMP/vuln-hunter.sarif" --fail-on kev
+          code=$?
+          set -e
+          echo "scan exit code: $code"
+          test "$code" -eq 2
+          node -e "
+            const s = JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'));
+            if (s.version !== '2.1.0') throw new Error('SARIF version mismatch');
+            if (!s.runs[0].results.length) throw new Error('SARIF results empty');
+            console.log('SARIF ok:', s.runs[0].tool.driver.name, s.runs[0].tool.driver.version, 'results=' + s.runs[0].results.length);
+          " "$RUNNER_TEMP/vuln-hunter.sarif"
+
+      - name: CLI smoke test - lookup
+        run: node bin/vuln-hunter.mjs lookup npm lodash 4.17.20 --format json > /dev/null
