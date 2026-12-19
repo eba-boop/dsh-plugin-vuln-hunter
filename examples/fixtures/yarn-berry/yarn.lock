@@ -1,0 +1,32 @@
+__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"@scope/clean@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "@scope/clean@npm:1.0.0"
+  checksum: fixture-clean
+  languageName: node
+  linkType: hard
+
+"lodash@npm:^4.17.20":
+  version: 4.17.20
+  resolution: "lodash@npm:4.17.20"
+  checksum: fixture-lodash
+  languageName: node
+  linkType: hard
+
+"workspace-app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "workspace-app@workspace:."
+  languageName: unknown
+  linkType: soft
+
+"zod@npm:^3.25.0":
+  version: 3.25.76
+  resolution: "zod@npm:3.25.76"
+  dependencies:
+    lodash: "npm:^4.17.20"
+  checksum: fixture-zod
+  languageName: node
+  linkType: hard

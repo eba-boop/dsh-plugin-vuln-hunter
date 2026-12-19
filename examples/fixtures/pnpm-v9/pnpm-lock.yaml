@@ -1,0 +1,65 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: false
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      '@scope/clean':
+        specifier: ^1.0.0
+        version: 1.0.0
+      left-pad:
+        specifier: ^1.3.0
+        version: 1.3.0
+      local-pkg:
+        specifier: link:../local-pkg
+        version: link:../local-pkg
+      lodash:
+        specifier: ^4.17.20
+        version: 4.17.20
+      url-pkg:
+        specifier: https://github.com/example/url-pkg/releases/download/v1.0.0/url-pkg-1.0.0.tgz
+        version: https://github.com/example/url-pkg/releases/download/v1.0.0/url-pkg-1.0.0.tgz
+      zod:
+        specifier: ^3.25.0
+        version: 3.25.76(a@1.0.0)
+
+packages:
+
+  '@scope/clean@1.0.0':
+    resolution: {integrity: sha512-clean}
+
+  '@scope/parent@1.0.0':
+    resolution: {integrity: sha512-parent}
+
+  left-pad@1.3.0:
+    resolution: {integrity: sha512-leftpad}
+
+  lodash@4.17.20:
+    resolution: {integrity: sha512-lodash}
+
+  zod@3.25.76:
+    resolution: {integrity: sha512-zod-old}
+
+  zod@4.6.7:
+    resolution: {integrity: sha512-zod-new}
+
+snapshots:
+
+  '@scope/clean@1.0.0': {}
+
+  '@scope/parent@1.0.0':
+    dependencies:
+      zod: 3.25.76(a@1.0.0)
+
+  left-pad@1.3.0: {}
+
+  lodash@4.17.20: {}
+
+  zod@3.25.76:
+    optional: true
+
+  zod@4.6.7: {}

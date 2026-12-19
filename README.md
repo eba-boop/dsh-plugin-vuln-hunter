@@ -1,6 +1,6 @@
 # dsh-plugin-vuln-hunter
 
-DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS 与 CISA KEV 排出风险优先级；支持单个查询、依赖清单与 lockfile（含传递依赖）批量扫描、生成 Markdown 报告、在用户确认后安全地升级修复，以及在书面授权范围内做非侵入式授权资产盘点（历史快照对比、16 类中间件服务指纹 OSV 核对、配置与暴露面风险识别（TLS 协议/弱套件、证书到期、安全响应头、Redis/MongoDB/Docker API 等暴露）、endoflife.date 生命周期（EOL）核对、Markdown 报告 / HTML 巡检卡片、资产清单导出、命令行定时巡检）。
+DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS 与 CISA KEV 排出风险优先级；支持单个查询、依赖清单与 lockfile（npm / pnpm / yarn / Cargo / Go，含传递依赖）批量扫描、生成 Markdown 报告、在用户确认后安全地升级修复，以及在书面授权范围内做非侵入式授权资产盘点（历史快照对比、16 类中间件服务指纹 OSV 核对、配置与暴露面风险识别（TLS 协议/弱套件、证书到期、安全响应头、Redis/MongoDB/Docker API 等暴露）、endoflife.date 生命周期（EOL）核对、Markdown 报告 / HTML 巡检卡片、资产清单导出、命令行定时巡检）。零 npm 依赖，Node.js 18+。
 
 仓库地址：<https://github.com/eba-boop/dsh-plugin-vuln-hunter>
 
@@ -12,7 +12,7 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
    - `git clone https://github.com/eba-boop/dsh-plugin-vuln-hunter.git`
    - 或在仓库页面 **Code → Download ZIP** 后解压到任意目录（目录路径建议不含空格和中文）
 2. 打开 DeepSeek Harness → 侧栏「插件」→「添加插件」→ 填入插件目录的**绝对路径**（含 `package.json` 和 `index.js` 的那一层）→ 保存并启用。
-3. 可选自检（应输出 25 项全部通过，需要联网访问 OSV / EPSS / KEV / endoflife.date）：
+3. 可选自检（应输出 30 项全部通过，需要联网访问 OSV / EPSS / KEV / endoflife.date）：
    ```bash
    node scripts/selftest.mjs
    ```
@@ -28,18 +28,24 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
 ## 提供的工具
 
 - `vuln_lookup(ecosystem, package, version)`：查询某个开源组件指定版本的公开已知漏洞（CVE/GHSA、严重度、修复版本、EPSS、是否在 KEV）。
-- `vuln_scan_manifest(path)`：读取本地依赖清单文件，批量查询其中每个依赖的已知漏洞，按风险优先级排序汇总。支持：
+- `vuln_scan_manifest(path)`：读取本地依赖清单或 lockfile，批量查询其中每个依赖的已知漏洞，按风险优先级排序汇总。返回字段含 `text / manifest / kind / meta / scanned / skipped / failed / vulnerable`。支持：
   - `package.json`（dependencies / devDependencies / optionalDependencies）
-  - `package-lock.json` / `npm-shrinkwrap.json`（v2/v3 与 v1 格式）：按实际安装版本解析，覆盖**直接依赖与传递依赖**，并统计直接/传递数量（v1 格式因缺少根依赖清单只给总数）
+  - `package-lock.json` / `npm-shrinkwrap.json`（v2/v3 与 v1 格式）：按实际安装版本解析，覆盖**直接依赖与传递依赖**，并统计直接/传递数量（v1 格式因缺少根依赖清单只给总数，不伪造直接依赖数）
+  - `pnpm-lock.yaml` / `pnpm-lock.yml`（lockfileVersion 6.x 与 9.x）：只解析 `packages:` + `importers:`（`snapshots:` 键与 packages 重复，跳过以免重复计数）；自动剥离 `(peer@x)` 后缀并去重；`importers` 三个依赖组都记为直接依赖；`link:` / `file:` / `workspace:` 本地包不查询，tarball / git URL 版本落 `skipped` 并标注「非 registry 版本」
+  - `yarn.lock`（Yarn Classic v1 与 Yarn Berry v2+）：解析 `version "x.y.z"` / `version: x.y.z` 与多行描述符；`workspace:` / `link:` / `file:` 本地包单列；git / tarball 等非 registry 来源落 `skipped`；**两种格式都没有根依赖清单，`meta.direct = null`，摘要显示「含传递依赖」，不伪造直接依赖数量**
+  - `Cargo.lock`（`[[package]]` 块）：按 `crates.io` 生态查询，同名多版本都保留；`registry+` / `sparse+` 来源才查询，`git+` 等非 registry 来源落 `skipped`，无 `source` 的本地路径 / 工作区包记入 `localDeps`；`meta.direct = null`
+  - `go.mod`（只解析 `require` 块与单行 `require`，忽略 `replace` / `exclude` / `retract`）：版本保留 `v` 前缀原样按 `Go` 生态查询；`// indirect` 标记传递依赖，直接/传递数量据此统计
   - `requirements*.txt`（仅解析 `name==version` 形式）
-  - 多个依赖时使用 OSV 批量接口（每批 100 个）查询，再按漏洞编号拉取详情；批量失败会自动降级为逐个查询。lockfile 单次最多扫描 600 个依赖，普通清单 80 个
-  - 暂不支持 `yarn.lock`、`pnpm-lock.yaml`
-- `vuln_report(path, output?)`：扫描依赖清单并生成 Markdown 漏洞报告（修复顺序总览表、逐条漏洞明细、未命中依赖、跳过项、说明与边界）。默认写到清单所在目录 `vuln-report-YYYYMMDD-HHmmss.md`，也可用 `output` 指定 `.md` 路径。
+  - 多个依赖时使用 OSV 批量接口（每批 100 个）查询，再按漏洞编号拉取详情；批量失败会自动降级为逐个查询。lockfile 单次最多扫描 1500 个依赖，普通清单 80 个；超出上限时**优先保留直接依赖**，其余按包名排序截断并在 `skipped` 说明
+  - 去重 key 对 `Go` / `crates.io` / `Maven` 保留大小写，npm / PyPI 不区分大小写
+  - **锁文件命中项的只读增强**：`vulnerable` 中来自 lockfile 的条目额外带 `parents`（从 lockfile 反查「谁把它带进来的」，如 pnpm `snapshots`、npm `packages[*].dependencies` / v1 嵌套树、yarn 依赖块；拿不到就返回空数组，不猜）、`commands`（对应包管理器的只读升级/排查命令，如 `pnpm update zod@4.6.6` + `pnpm why zod`、`npm audit fix`、`yarn up`、`cargo update -p`、`go get`）与 `overrideTemplate`（`overrides` / `pnpm.overrides` / `resolutions` JSON 片段，仅作字符串参考，**绝不写入文件**）
+  - 仍不支持：`pom.xml`、`go.sum`、`composer.lock`、`Gemfile.lock`（原因见文末「边界」）
+- `vuln_report(path, output?)`：扫描依赖清单或 lockfile 并生成 Markdown 漏洞报告（修复顺序总览表、逐条漏洞明细、未命中依赖、跳过项、说明与边界；lockfile 命中项附带引入方、建议命令与依赖覆盖片段；`package.json` 扫描额外列出范围声明与本地包，并提示同目录可改扫的 lockfile）。默认写到清单所在目录 `vuln-report-YYYYMMDD-HHmmss.md`，也可用 `output` 指定 `.md` 路径。
 - `vuln_fix(path, apply?, install?)`：为可修复的依赖计算“能清掉全部漏洞的最低目标版本”（会先在候选版本上复查 OSV，必要时继续抬升），并生成修复方案。
   - 默认 `apply=false`（**dry-run**）：只返回计划、每个依赖的等效命令、是否跨大版本，不修改任何文件。
   - `apply=true`（需用户明确确认）：先把清单备份为 `<清单>.bak-<时间戳>`，再改写 `package.json` 或 `requirements*.txt` 的版本声明；随后自动复扫并对比漏洞数。
   - `install=true`（仅 npm 且需 `apply=true`）：在清单目录执行 `npm install --no-audit --no-fund`，自动生成/更新 lockfile。
-  - 不支持直接修改 lockfile；`install=true` 单独使用会被拒绝。
+  - 不支持直接修改任何 lockfile（`package-lock.json` / `npm-shrinkwrap.json` / `pnpm-lock.yaml` / `yarn.lock` / `Cargo.lock` / `go.mod` 一律拒绝并给出对应包管理器命令，不会改写或触碰文件）；`install=true` 单独使用会被拒绝。
 - `asset_scan(path, confirm?, output?, history?, webhook?, webhookType?, webhookSecret?, webhookAlways?)`：**授权资产扫描**（非侵入式盘点）。读取授权范围清单 JSON，只扫描清单里登记的目标与端口，做 TCP 连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头与服务横幅识别，自动给出**配置与暴露面风险**（含 `critical` 紧急级别）、**服务指纹 OSV 漏洞核对**与 **endoflife.date 生命周期（EOL）核对**，可选输出 Markdown 报告或**单文件 HTML 巡检卡片**（`output` 以 `.md` 结尾写 Markdown，以 `.html` 结尾写可离线打开的卡片，支持深色模式与打印，无任何外部资源；卡片与报告内嵌最近巡检趋势并展示范围缺口），可选把结果推送到 Webhook：
   - 省略 `confirm`：**dry-run 预检**，校验授权与范围并返回计划，不发起任何网络请求。
   - `confirm` 必须与清单中的 `authorizationRef` 完全一致才会真正发包；不一致直接拒绝，且不发包。
@@ -64,17 +70,23 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
 - `asset_inventory(path, output?, format?)`：从授权范围清单与巡检历史快照**导出资产清单**（`csv` 默认 / `json` / `md`），包含资产名称、目标、地址、端口、协议、HTTP 状态、服务指纹、TLS 证书主题与到期、状态、首次发现、最近发现时间。只读取本地文件并写一个导出文件，**不发起任何网络请求**。尚无巡检快照时导出登记资产并标记“未扫描”；公网未授权的范围缺口会以“未扫描（公网未授权）”行列入台账；授权过期仍可导出历史结果，但会给出提醒。CSV 带 UTF-8 BOM，并对以 `= + - @` 开头的单元格做防公式注入处理。
 - `asset_dashboard(path, output?)`：从授权范围清单与本地巡检历史快照生成**单文件离线趋势看板 HTML**（内联 SVG 图表、深色模式、打印友好、无任何外部资源，不发起任何网络请求）：开放端口走势、风险等级堆叠趋势（紧急/高/中/低）、最近一次变化、快照时间线（新增/关闭/变化、EOL、范围缺口、公网目标）、端口生命周期表（首次/最近发现、持续开放/最近新增/最近关闭、出现次数与指纹变化）；如最近一次巡检存在范围缺口或公网目标会显著提示。旧版本（v0.12 及更早）没有 `summary` 的快照会按端口结果兼容统计并标注“早期快照”。`output` 省略时写到授权清单同目录 `<清单名>-dashboard.html`；尚无巡检快照时会提示先执行巡检。至少有一次巡检快照后可用。
 
-版本说明：`^`、`~`、`=` 前缀会取下界精确版本查询；`>=`、`<`、`*`、`latest`、`workspace:` 等范围写法无法确定精确版本，会在结果里列为“跳过”。
+版本表达语义（`package.json`）：
+- 精确版本、`^`、`~`、`=` 前缀：按声明的版本（下界）查询。
+- `>=1.2.3`、`>1.2.3`、`>=1.2.3 <2.0.0` 等范围声明：抽出下界版本查询，并在 `meta.rangeDeps`、摘要与报告「范围声明（按下界版本查询）」中逐条标注。
+- `*`、`latest`、`x`、`1.x`、空声明：无法定位实际版本，列入 `skipped`，摘要追加提示「范围声明无法定位实际版本，请扫描同目录 lockfile」。
+- `workspace:`、`link:`、`file:`、`portal:`、`catalog:`：本地/工作区包，记入 `meta.localDeps`，不查询 OSV，也不污染 `skipped` 计数。
+- `git+…`、`https://…tgz`、`github:`、`npm:` 别名等非 registry 来源：列入 `skipped` 并标注「非 registry 版本，不在 OSV 坐标覆盖内」。
+- 扫描 `package.json` 时若同目录存在 `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock`，会在 `meta.suggestion`、摘要与报告中提示「建议改扫它以获得实际安装版本与传递依赖」。
 
 ## 推荐的修复流程
 
 1. 调用 `vuln_fix({ path })`（dry-run），查看计划与命令，特别是标记“跨大版本需回归测试”的依赖。
 2. 用户确认后调用 `vuln_fix({ path, apply: true })`；npm 项目可加 `install: true` 同时安装并更新 lockfile。
 3. 查看返回的 `afterVulnerable / afterVulnCount / remaining`：为零即清零；残留项会列出，需人工处理。
-4. 若安装了依赖（存在 `package-lock.json`），再对 lockfile 扫一遍：清单只能看到直接依赖，传递依赖的漏洞（如 express 带进来的 `qs`、mocha 带进来的 `serialize-javascript`）只有 lockfile 才能看到。
+4. 若已安装依赖（存在 `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock` / `Cargo.lock` / `go.mod`），再对 lockfile 扫一遍：清单只能看到直接依赖，传递依赖的漏洞（如 express 带进来的 `qs`、pnpm 项目里 `zod@3.25.76`）只有 lockfile 才能看到；lockfile 扫描结果的命中项会直接给出 `parents`（引入方）、`commands`（包管理器升级命令）与 `overrideTemplate`（依赖覆盖片段）。
 5. 建议操作前先 `git commit`，安装后跑一遍项目测试。
 
-> `vuln_fix` 只改 `package.json` / `requirements*.txt`，不直接改 lockfile；lockfile 里的传递依赖漏洞请通过升级对应父依赖、或在该目录运行 `npm audit fix` 处理。
+> `vuln_fix` 只改 `package.json` / `requirements*.txt`，不直接改任何 lockfile（npm / pnpm / yarn / Cargo / go.mod 全部拒绝并给出对应命令）；lockfile 里的传递依赖漏洞请按扫描结果给出的 `parents` 找到引入方、用 `commands` 升级（npm：`npm audit fix` / 升级父依赖；pnpm：`pnpm update <pkg>` 或 `pnpm.overrides`；yarn：`yarn up` / `resolutions`；Cargo：`cargo update -p`；Go：`go get`），由包管理器生成新的 lockfile。
 
 ## 授权范围清单示例
 
@@ -184,6 +196,7 @@ schtasks /Create /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 09:00 /TN "VulnHunter-Ass
 ```bash
 node bin/vuln-hunter.mjs --help
 node bin/vuln-hunter.mjs scan package-lock.json --fail-on high        # 扫描并做门禁
+node bin/vuln-hunter.mjs scan pnpm-lock.yaml --format json           # 支持 pnpm / yarn.lock / Cargo.lock / go.mod
 node bin/vuln-hunter.mjs scan . --format sarif --output vuln-hunter.sarif --fail-on kev
 node bin/vuln-hunter.mjs report package.json --output vuln-report.md
 node bin/vuln-hunter.mjs lookup npm lodash 4.17.20 --format json
@@ -195,16 +208,16 @@ node bin/vuln-hunter.mjs dashboard examples/authorized-scope.local-demo.json --o
 node bin/vuln-hunter.mjs selftest
 ```
 
-> 如果在项目里用 `npm install github:eba-boop/dsh-plugin-vuln-hunter` 安装，或 `npm link` 本目录，也可以直接用 `vuln-hunter <命令>`；在别的仓库里临时用可写 `npx --yes github:eba-boop/dsh-plugin-vuln-hunter scan package-lock.json --fail-on high`。npm 包只包含运行所需文件（约 9 个文件、78 KB），不含 `examples/` 自检夹具；要跑 `selftest` 请在 `git clone` 的完整仓库目录中执行。
+> 如果在项目里用 `npm install github:eba-boop/dsh-plugin-vuln-hunter` 安装，或 `npm link` 本目录，也可以直接用 `vuln-hunter <命令>`；在别的仓库里临时用可写 `npx --yes github:eba-boop/dsh-plugin-vuln-hunter scan package-lock.json --fail-on high`。npm 包只包含运行所需文件（约 9 个文件、130 KB），不含 `examples/` 自检夹具；要跑 `selftest` 请在 `git clone` 的完整仓库目录中执行。
 
-- `scan <清单|目录>`：`<清单>` 可以是文件，也可以是目录（按 `package-lock.json` → `npm-shrinkwrap.json` → `package.json` → `requirements.txt` 顺序自动选择）。`--format text|json|md|sarif` 选输出格式（默认 `text`），`--output <文件>` 写文件，`--fail-on` 做门禁，`--ignore` / `--no-ignore` 控制忽略清单。
+- `scan <清单|目录>`：`<清单>` 可以是文件，也可以是目录（按 `package-lock.json` → `pnpm-lock.yaml` → `yarn.lock` → `npm-shrinkwrap.json` → `package.json` → `Cargo.lock` → `go.mod` → `requirements.txt` 顺序自动选择）。支持 `package.json`、`package-lock.json` / `npm-shrinkwrap.json`、`pnpm-lock.yaml` / `.yml`（v6/v9）、`yarn.lock`（v1/berry）、`Cargo.lock`、`go.mod`、`requirements*.txt`。`--format text|json|md|sarif` 选输出格式（默认 `text`；`json` 含 `meta`：lockfile 版本、直接/传递/本地包数量、本地包列表、范围声明、改扫提示等），`--output <文件>` 写文件，`--fail-on` 做门禁，`--ignore` / `--no-ignore` 控制忽略清单。
 - `report <清单>`：生成 Markdown 报告（默认写到清单同目录 `vuln-report-时间戳.md`，`--output` 指定路径，需以 `.md` 结尾），支持与 `scan` 相同的 `--fail-on` / `--ignore` / `--no-ignore`。
 - `lookup <生态> <包> <版本>`：单组件查询，`--format text|json`。
 - `fix <清单>`：默认 dry-run；`--apply` 才改写清单（先备份 `.bak-时间戳`）；`--install` 仅 npm 且需配合 `--apply`；`--json` 输出结构化结果。
 - `inventory <授权清单>`：导出资产台账（`csv` 默认 / `json` / `md`），不发起任何网络请求；公网未授权的范围缺口会标记为“未扫描（公网未授权）”。
 - `scope <授权清单>`：只做本地检查，列出可扫描目标与分类（内网/回环、公网已授权、域名）、公网未授权的范围缺口、计划连接数与有效期状态；`--json` 输出结构化结果。
 - `dashboard <授权清单>`：读取本地历史快照生成单文件离线趋势看板 HTML（`--output` 指定路径，默认 `<清单名>-dashboard.html`）；`--json` 输出结构化结果；不发起任何网络请求。
-- `selftest`：运行 25 项自检（额外参数原样透传给 `scripts/selftest.mjs`）。
+- `selftest`：运行 30 项自检（额外参数原样透传给 `scripts/selftest.mjs`）。
 
 ### 门禁 `--fail-on` 与退出码
 
@@ -229,7 +242,7 @@ node bin/vuln-hunter.mjs selftest
 
 ### 在 GitHub Actions 里做依赖门禁
 
-本仓库的 `.github/workflows/ci.yml` 会自动运行 25 项自检和 CLI 冒烟测试（含 SARIF 生成与门禁退出码断言）；`.github/workflows/security.yml` 额外运行依赖门禁 + Semgrep + Gitleaks + Trivy 并把 SARIF 上传到 Code Scanning（见下节）。在自己的项目里接入示例（把本插件仓库放在 `tools/dsh-plugin-vuln-hunter` 子目录，或用 `npx`）：
+本仓库的 `.github/workflows/ci.yml` 会自动运行 30 项自检和 CLI 冒烟测试（含 SARIF 生成与门禁退出码断言）；`.github/workflows/security.yml` 额外运行依赖门禁 + Semgrep + Gitleaks + Trivy 并把 SARIF 上传到 Code Scanning（见下节）。在自己的项目里接入示例（把本插件仓库放在 `tools/dsh-plugin-vuln-hunter` 子目录，或用 `npx`）：
 
 ```yaml
 name: dependency-gate
@@ -272,8 +285,8 @@ jobs:
 node scripts/selftest.mjs
 ```
 
-共 25 项：7 个工具注册与调用、OSV/EPSS/KEV 真实查询、清单与 lockfile 扫描、报告、修复 dry-run/apply、授权扫描预检/拒绝越界/真实探测、快照对比、资产导出、指纹与 HTML 卡片、配置暴露面风险与 EOL 核对、独立 CLI 与 CI 门禁（SARIF / `--fail-on` / 忽略清单生效与过期恢复）、Webhook 通知（企业微信/钉钉加签/飞书卡片/通用 JSON/dry-run 不推送/失败降级）、范围缺口闭环与公网暴露风险上调（含 VNC 横幅识别）、趋势看板（多快照 SVG 图表/旧快照兼容/卡片内嵌趋势）、常驻巡检循环与系统定时任务预览（`--watch` / `--print-task` / CLI `scope` 与 `dashboard`）。
+共 30 项：7 个工具注册与调用、OSV/EPSS/KEV 真实查询、清单与 lockfile 扫描、报告、修复 dry-run/apply、授权扫描预检/拒绝越界/真实探测、快照对比、资产导出、指纹与 HTML 卡片、配置暴露面风险与 EOL 核对、独立 CLI 与 CI 门禁（SARIF / `--fail-on` / 忽略清单生效与过期恢复）、Webhook 通知（企业微信/钉钉加签/飞书卡片/通用 JSON/dry-run 不推送/失败降级）、范围缺口闭环与公网暴露风险上调（含 VNC 横幅识别）、趋势看板（多快照 SVG 图表/旧快照兼容/卡片内嵌趋势）、常驻巡检循环与系统定时任务预览（`--watch` / `--print-task` / CLI `scope` 与 `dashboard`）、pnpm-lock v9/v6 解析、yarn.lock v1/berry 解析、Cargo.lock 与 go.mod 解析、lockfile 只读增强（引入方/建议命令/覆盖片段）与 `vuln_fix` 对 5 种 lockfile 一律拒绝且不改盘、版本表达语义与同目录 lockfile 提示（[14]）、截断排序与大小写去重。夹具位于 `examples/fixtures/`（`pnpm-v9`、`pnpm-v6`、`yarn-v1`、`yarn-berry`、`cargo`、`go`）。
 
 ## 边界
 
-除本地查询外，`asset_scan` / `asset-watch.mjs` 配置了 `webhook` 时会向你指定的地址发送一条包含巡检摘要的 HTTP POST（仅在 `confirm` 生效并实际扫描后）；不会向未配置的第三方地址发送数据。只读取本地清单、只查询公开情报（OSV、EPSS、CISA KEV、endoflife.date）；除用户确认后的 `vuln_fix apply`（改写清单、可选 npm install）、`vuln_report` / `asset_scan`（写 .md / .html）、`asset_scan` 历史快照（写 `.vuln-hunter-history/*.json`）、`asset_inventory`（写导出文件）、`asset_dashboard`（写趋势看板 .html）以及 `asset-watch.mjs --install-task/--uninstall-task`（注册/删除当前用户的系统定时任务）外不改动任何文件或系统配置。`asset_scan` 仅对授权范围清单内的目标做非侵入式连通性、响应头与指纹识别，且需要 `confirm` 与授权编号一致才会发包；不扫描范围外目标，不验证或利用漏洞，不发送攻击载荷，不发送认证或业务命令。公网目标默认不扫描，只作为“范围缺口”提示；只有显式 `allowPublic` 放行后才会扫描并按暴露面上调风险等级；该上调是启发式排序，不改变“结果仅代表扫描时间点指纹”的事实，不能替代人工核实或渗透测试。未命中漏洞不代表绝对安全，开放端口也不代表存在漏洞，服务指纹版本可能被改写或与底层组件不一致；配置与暴露面风险基于协商到的 TLS 参数、证书、响应头与横幅自动判断，属于启发式提示，可能受反向代理或认证网关影响；TLS 旧协议检测只反映本次握手协商结果（若服务器仅支持被 OpenSSL 默认策略拒绝的旧协议可能无法完成握手，需人工用 `openssl s_client` 核实）；EOL 数据仅覆盖 endoflife.date 收录的产品，发行版回移补丁与厂商扩展支持需以实际支持策略为准；趋势看板与历史对比仅基于本地快照，最多保留 30 次，早期快照缺少摘要时只统计端口数。
+除本地查询外，`asset_scan` / `asset-watch.mjs` 配置了 `webhook` 时会向你指定的地址发送一条包含巡检摘要的 HTTP POST（仅在 `confirm` 生效并实际扫描后）；不会向未配置的第三方地址发送数据。只读取本地清单、只查询公开情报（OSV、EPSS、CISA KEV、endoflife.date）；除用户确认后的 `vuln_fix apply`（改写清单、可选 npm install）、`vuln_report` / `asset_scan`（写 .md / .html）、`asset_scan` 历史快照（写 `.vuln-hunter-history/*.json`）、`asset_inventory`（写导出文件）、`asset_dashboard`（写趋势看板 .html）以及 `asset-watch.mjs --install-task/--uninstall-task`（注册/删除当前用户的系统定时任务）外不改动任何文件或系统配置。依赖扫描侧：**零 npm 依赖**，所有 lockfile（npm、pnpm、yarn、Cargo、go.mod）均由内置窄解析器只读解析，不执行 `pnpm` / `yarn` / `cargo` / `go` / `mvn` 等外部包管理器命令；`lockfile` 命中项的 `parents` / `commands` / `overrideTemplate` 仅为只读提示（反查自本地 lockfile 与 OSV 修复版本），不会写入任何文件；`vuln_fix` 仅改写 `package.json` 与 `requirements*.txt`，对任何 lockfile 一律拒绝（磁盘文件 mtime 不变）。`pom.xml` 的父继承 / `${properties}` / BOM `dependencyManagement` 无法在不引入依赖的前提下可靠解析，因此未支持 `pom.xml`、`go.sum`（同一模块多版本哈希行易被误判为多实例）、`composer.lock`、`Gemfile.lock`；`package.json` 的范围声明（`>=` / `>`）按下界查询、`*` / `latest` 等无法定位实际版本的只能跳过，真实安装版本请扫描同目录 lockfile。`asset_scan` 仅对授权范围清单内的目标做非侵入式连通性、响应头与指纹识别，且需要 `confirm` 与授权编号一致才会发包；不扫描范围外目标，不验证或利用漏洞，不发送攻击载荷，不发送认证或业务命令。公网目标默认不扫描，只作为“范围缺口”提示；只有显式 `allowPublic` 放行后才会扫描并按暴露面上调风险等级；该上调是启发式排序，不改变“结果仅代表扫描时间点指纹”的事实，不能替代人工核实或渗透测试。未命中漏洞不代表绝对安全，开放端口也不代表存在漏洞，服务指纹版本可能被改写或与底层组件不一致；配置与暴露面风险基于协商到的 TLS 参数、证书、响应头与横幅自动判断，属于启发式提示，可能受反向代理或认证网关影响；TLS 旧协议检测只反映本次握手协商结果（若服务器仅支持被 OpenSSL 默认策略拒绝的旧协议可能无法完成握手，需人工用 `openssl s_client` 核实）；EOL 数据仅覆盖 endoflife.date 收录的产品，发行版回移补丁与厂商扩展支持需以实际支持策略为准；趋势看板与历史对比仅基于本地快照，最多保留 30 次，早期快照缺少摘要时只统计端口数。

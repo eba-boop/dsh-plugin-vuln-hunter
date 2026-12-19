@@ -11,6 +11,7 @@
 import { execFile } from 'node:child_process'
 import { createHash, createHmac } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
+import { existsSync } from 'node:fs'
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -39,7 +40,7 @@ const KEV_TTL_MS = 24 * 60 * 60 * 1000
 const EPSS_BATCH = 50
 const SEVERITY_RANK = { CRITICAL: 4, HIGH: 3, MODERATE: 2, LOW: 1, UNKNOWN: 0 }
 const MAX_DEPS = 80
-const MAX_LOCK_DEPS = 600
+const MAX_LOCK_DEPS = 1500
 const QUERY_CONCURRENCY = 4
 const CVE_RE = /^CVE-\d{4}-\d+$/
 
@@ -429,33 +430,99 @@ export const vulnLookupTool = {
 // ---------- 依赖清单批量扫描 ----------
 
 const EXACT_VERSION_RE = /^[\^~=]?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/
+const LOWER_BOUND_RE = /^>=?\s*v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\s|$)/
+const LOCAL_SPEC_RE = /^(workspace:|link:|file:|portal:|catalog:)/
+const NON_REGISTRY_SPEC_RE = /^(git\+|git:|github:|gitlab:|bitbucket:|https?:|ssh:|npm:)|\.tgz(?:\b|$)/
 
 function parseVersionSpec(spec) {
   const match = EXACT_VERSION_RE.exec(String(spec ?? '').trim())
   return match ? match[1] : null
 }
 
+/**
+ * 解析 package.json 的版本声明，区分五类：
+ * - version：精确版本 / `^` / `~` / `=` 前缀（取版本号查询，语义为下界）
+ * - range：`>=1.2.3`、`>1.2.3`、`>=1.2.3 <2.0.0` 等范围声明（抽出下界版本查询）
+ * - local：`workspace:` / `link:` / `file:` / `portal:` / `catalog:`（本地包，不查 OSV）
+ * - non-registry：git / http(s) / github: / npm: 别名 / tarball（不在 OSV 坐标覆盖内）
+ * - unlocated：`*`、`latest`、`x`、`1.x`、空声明等无法定位实际版本
+ */
+function classifyVersionSpec(spec) {
+  const raw = String(spec ?? '').trim()
+  if (!raw) return { type: 'unlocated', version: null, raw }
+  if (LOCAL_SPEC_RE.test(raw)) return { type: 'local', version: null, raw }
+  if (NON_REGISTRY_SPEC_RE.test(raw)) return { type: 'non-registry', version: null, raw }
+  const exact = EXACT_VERSION_RE.exec(raw)
+  if (exact) return { type: 'version', version: exact[1], raw }
+  const lower = LOWER_BOUND_RE.exec(raw)
+  if (lower) return { type: 'range', version: lower[1], raw }
+  return { type: 'unlocated', version: null, raw }
+}
+
 function parsePackageJson(text) {
   const data = JSON.parse(text)
   const deps = []
   const skipped = []
+  const localDeps = []
+  let unlocated = false
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies']) {
     const group = data?.[field]
     if (!group || typeof group !== 'object') continue
     for (const [pkg, spec] of Object.entries(group)) {
-      const version = parseVersionSpec(spec)
-      if (version) deps.push({ ecosystem: 'npm', package: pkg, version })
-      else skipped.push(`${pkg}（${String(spec)}）`)
+      const info = classifyVersionSpec(spec)
+      if (info.type === 'version') {
+        deps.push({ ecosystem: 'npm', package: pkg, version: info.version })
+      } else if (info.type === 'range') {
+        deps.push({ ecosystem: 'npm', package: pkg, version: info.version, rangeSpec: info.raw })
+      } else if (info.type === 'local') {
+        localDeps.push(`${pkg}（${info.raw.slice(0, 60)}）`)
+      } else if (info.type === 'non-registry') {
+        skipped.push(`${pkg}（非 registry 版本，不在 OSV 坐标覆盖内：${info.raw.slice(0, 60)}）`)
+      } else {
+        unlocated = true
+        skipped.push(`${pkg}（${info.raw || '空声明'}）`)
+      }
     }
   }
-  return { deps, skipped }
+  return { deps, skipped, meta: { localDeps, local: localDeps.length, unlocated } }
+}
+
+/** 反查 npm package-lock 中各包的引入方（v2/v3 看 packages[*].dependencies，v1 看嵌套树）。 */
+function collectNpmLockParents(data) {
+  const parents = {}
+  const add = (childName, parentName) => {
+    const list = parents[childName] ?? (parents[childName] = [])
+    if (!list.includes(parentName) && list.length < 50) list.push(parentName)
+  }
+  const packages = data?.packages
+  if (packages && typeof packages === 'object') {
+    for (const [key, info] of Object.entries(packages)) {
+      if (info?.link === true) continue
+      const parentName =
+        key === '' ? '根依赖' : key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length)
+      for (const field of ['dependencies', 'optionalDependencies']) {
+        for (const depName of Object.keys(info?.[field] ?? {})) add(depName, parentName)
+      }
+    }
+    return parents
+  }
+  const walk = (tree, parentName) => {
+    for (const [pkg, info] of Object.entries(tree ?? {})) {
+      if (parentName) add(pkg, parentName)
+      if (info?.dependencies) walk(info.dependencies, pkg)
+    }
+  }
+  walk(data?.dependencies, '根依赖')
+  return parents
 }
 
 function parsePackageLock(text) {
   const data = JSON.parse(text)
   const deps = []
   const skipped = []
-  const meta = { lockfileVersion: Number(data?.lockfileVersion) || 0, direct: 0, transitive: 0 }
+  const meta = { lockfileVersion: Number(data?.lockfileVersion) || 0, direct: 0, transitive: 0, lockLabel: '' }
+  meta.lockLabel = `lockfile${meta.lockfileVersion ? ` v${meta.lockfileVersion}` : ''}`
+  const parents = collectNpmLockParents(data)
   const packages = data?.packages
   if (packages && typeof packages === 'object') {
     const root = packages[''] ?? {}
@@ -474,7 +541,7 @@ function parsePackageLock(text) {
       }
       deps.push({ ecosystem: 'npm', package: name, version, direct: directNames.has(name.toLowerCase()) })
     }
-    return { deps, skipped, meta }
+    return { deps, skipped, meta, parents }
   }
   // lockfile v1：dependencies 为嵌套树，没有根依赖清单，无法区分直接/传递依赖
   meta.direct = null
@@ -486,7 +553,7 @@ function parsePackageLock(text) {
     }
   }
   walk(data?.dependencies)
-  return { deps, skipped, meta }
+  return { deps, skipped, meta, parents }
 }
 
 function parseRequirements(text) {
@@ -506,15 +573,34 @@ function detectManifestKind(file) {
   const fileName = basename(file).toLowerCase()
   if (fileName === 'package.json') return 'npm-package'
   if (fileName === 'package-lock.json' || fileName === 'npm-shrinkwrap.json') return 'npm-lock'
+  if (fileName === 'pnpm-lock.yaml' || fileName === 'pnpm-lock.yml') return 'pnpm-lock'
+  if (fileName === 'yarn.lock') return 'yarn-lock'
+  if (fileName === 'cargo.lock') return 'cargo-lock'
+  if (fileName === 'go.mod') return 'go-mod'
   if (/^requirements.*\.txt$/.test(fileName)) return 'requirements-txt'
   return null
+}
+
+const LOCK_KINDS = new Set(['npm-lock', 'pnpm-lock', 'yarn-lock', 'cargo-lock', 'go-mod'])
+
+/** 是否 lockfile 类清单（覆盖传递依赖、使用更高扫描上限、vuln_fix 拒绝直接改写）。 */
+function isLockKind(kind) {
+  return LOCK_KINDS.has(kind)
+}
+
+/** Go 模块路径、crates.io 包名与 Maven 坐标大小写敏感，去重时保留原样。 */
+const CASE_SENSITIVE_ECOSYSTEMS = new Set(['Go', 'crates.io', 'Maven'])
+
+function depDedupeKey(dep) {
+  const raw = `${dep.ecosystem}:${dep.package}@${dep.version}`
+  return CASE_SENSITIVE_ECOSYSTEMS.has(dep.ecosystem) ? raw : raw.toLowerCase()
 }
 
 function uniqueDeps(deps) {
   const seen = new Map()
   const out = []
   for (const dep of deps) {
-    const key = `${dep.ecosystem}:${dep.package}@${dep.version}`.toLowerCase()
+    const key = depDedupeKey(dep)
     const existing = seen.get(key)
     if (existing) {
       if (dep.direct) existing.direct = true
@@ -525,6 +611,585 @@ function uniqueDeps(deps) {
     out.push(copy)
   }
   return out
+}
+
+/** 超出单次扫描上限时优先保留直接依赖，其余按包名排序截断。 */
+export function truncateDeps(deps, limit = MAX_LOCK_DEPS) {
+  return [...deps]
+    .sort((a, b) => {
+      const ad = a.direct === true ? 0 : 1
+      const bd = b.direct === true ? 0 : 1
+      if (ad !== bd) return ad - bd
+      const byPkg = a.package.localeCompare(b.package)
+      if (byPkg !== 0) return byPkg
+      return a.version.localeCompare(b.version, 'en', { numeric: true })
+    })
+    .slice(0, limit)
+}
+
+function stripPeerSuffix(value) {
+  return String(value ?? '').replace(/\(.*$/, '')
+}
+
+/** 记录「谁把它带进来的」：parents[childName 或 childName@version] = [parentLabel...] */
+function addParent(parents, childKey, parentLabel) {
+  const key = String(childKey ?? '')
+  if (!key || !parentLabel) return
+  const list = parents[key] ?? (parents[key] = [])
+  if (!list.includes(parentLabel) && list.length < 50) list.push(parentLabel)
+}
+
+function lookupParents(parents, item) {
+  if (!parents) return []
+  const exact = parents[`${item.package}@${item.version}`]
+  if (Array.isArray(exact) && exact.length > 0) return exact
+  const byName = parents[item.package]
+  return Array.isArray(byName) ? byName : []
+}
+
+/** 取 `name@version(peer)(peer)` / `/name@version(peer)` 里的名字与版本（先剥离 peer 后缀，再从最后一个 @ 切分）。 */
+function splitPnpmKey(rawKey) {
+  const body = stripPeerSuffix(String(rawKey ?? '').replace(/^\//, '')).trim()
+  const at = body.lastIndexOf('@')
+  if (at <= 0) return null
+  return { name: body.slice(0, at), version: body.slice(at + 1) }
+}
+
+const PNPM_URL_SPEC_RE = /^(https?:|git\+|github\.com\/|gitlab\.com\/|bitbucket\.org\/)/
+const PNPM_LOCAL_SPEC_RE = /^(link:|file:|workspace:)/
+
+const yamlLineKey = (line) => line.trim().replace(/:\s*$/, '').replace(/^['"]|['"]$/g, '')
+
+/** 反查 pnpm lockfile 各包的引入方：importers（直接依赖）+ snapshots（v9）/ packages（v6）的依赖映射。 */
+function collectPnpmParents(text) {
+  const parents = {}
+  let section = ''
+  let entry = ''
+  let inDeps = false
+  let importer = ''
+  let importerGroup = ''
+  let importerPkg = ''
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const ind = line.length - line.trimStart().length
+    if (ind === 0) {
+      section = yamlLineKey(line)
+      entry = ''
+      inDeps = false
+      importer = ''
+      importerGroup = ''
+      importerPkg = ''
+      continue
+    }
+    if (section === 'snapshots' || section === 'packages') {
+      if (ind === 2) {
+        inDeps = false
+        entry = ''
+        if (trimmed.endsWith(':') || /:\s*\{\}\s*$/.test(trimmed)) {
+          const parts = splitPnpmKey(yamlLineKey(line))
+          if (parts) entry = `${parts.name}@${stripPeerSuffix(parts.version)}`
+        }
+        continue
+      }
+      if (ind === 4) {
+        inDeps = /^(dependencies|optionalDependencies):\s*$/.test(trimmed)
+        continue
+      }
+      if (inDeps && ind === 6 && entry) {
+        const m = /^(['"]?)([^:'"]+)\1:\s*(\S.*)$/.exec(trimmed)
+        if (m) {
+          const childName = m[2].trim()
+          const childSpec = m[3].trim().replace(/^['"]|['"]$/g, '')
+          const childVersion = stripPeerSuffix(childSpec)
+          if (PNPM_LOCAL_SPEC_RE.test(childSpec) || PNPM_URL_SPEC_RE.test(childSpec)) continue
+          if (/^\d+\.\d+\.\d+/.test(childVersion)) addParent(parents, `${childName}@${childVersion}`, entry)
+        }
+      }
+      continue
+    }
+    if (section === 'importers') {
+      if (ind === 2 && trimmed.endsWith(':')) {
+        importer = yamlLineKey(line)
+        importerGroup = ''
+        importerPkg = ''
+        continue
+      }
+      if (ind === 4 && trimmed.endsWith(':')) {
+        importerGroup = /^(dependencies|devDependencies|optionalDependencies)$/.test(yamlLineKey(line))
+          ? yamlLineKey(line)
+          : ''
+        importerPkg = ''
+        continue
+      }
+      if (!importerGroup) continue
+      if (ind === 6) {
+        const inline = /^(['"]?[^'":]+['"]?):\s+(\S.*)$/.exec(trimmed)
+        if (inline) {
+          const pkg = inline[1].replace(/^['"]|['"]$/g, '')
+          const spec = inline[2].trim().replace(/^['"]|['"]$/g, '')
+          const version = stripPeerSuffix(spec)
+          if (!PNPM_LOCAL_SPEC_RE.test(spec) && !PNPM_URL_SPEC_RE.test(spec) && /^\d+\.\d+\.\d+/.test(version)) {
+            addParent(parents, `${pkg}@${version}`, `根依赖${importer && importer !== '.' ? `（${importer}）` : ''}`)
+          }
+          continue
+        }
+        if (trimmed.endsWith(':')) importerPkg = yamlLineKey(line)
+        continue
+      }
+      if (importerPkg && ind === 8) {
+        const m = /^version:\s+(.+)$/.exec(trimmed)
+        if (m) {
+          const spec = m[1].trim().replace(/^['"]|['"]$/g, '')
+          const version = stripPeerSuffix(spec)
+          if (!PNPM_LOCAL_SPEC_RE.test(spec) && !PNPM_URL_SPEC_RE.test(spec) && /^\d+\.\d+\.\d+/.test(version)) {
+            addParent(parents, `${importerPkg}@${version}`, `根依赖${importer && importer !== '.' ? `（${importer}）` : ''}`)
+          }
+        }
+      }
+    }
+  }
+  return parents
+}
+
+/**
+ * pnpm-lock.yaml 窄解析器（零依赖，不引 YAML 库）。
+ * 只认 pnpm lockfile 的固定缩进结构：lockfileVersion 6 / 9。
+ * - importers 段：直接依赖（monorepo 多个 importer 全部记为 direct）
+ * - packages 段：全量实际安装版本（含传递依赖）；snapshots 段键与 packages 重复，跳过
+ * - 版本带 (peer@x) 后缀需剥离；link:/file:/workspace: 记为本地包，不查 OSV；
+ *   tarball / git URL 无法映射到 OSV 坐标，落 skipped。
+ */
+function parsePnpmLock(text) {
+  const verMatch = /^lockfileVersion:\s*['"]?([\d.]+)/m.exec(text)
+  const lockfileVersion = verMatch ? Number(verMatch[1]) : NaN
+  if (!Number.isFinite(lockfileVersion) || lockfileVersion < 6) {
+    throw new Error(
+      `无法识别 pnpm lockfileVersion（读到：${verMatch ? verMatch[1] : '缺失'}）。支持 6.x 与 9.x；请升级插件或改用 package.json 扫描。`,
+    )
+  }
+  const deps = []
+  const skipped = []
+  const localDeps = []
+  const meta = { lockfileVersion, lockLabel: `pnpm-lock v${lockfileVersion}`, importers: 0 }
+  const indentOf = (line) => line.length - line.trimStart().length
+
+  const pushVersion = (pkg, raw, direct) => {
+    const spec = String(raw ?? '').trim().replace(/^['"]|['"]$/g, '')
+    if (!spec) return
+    if (PNPM_LOCAL_SPEC_RE.test(spec)) {
+      localDeps.push(`${pkg}（${spec.slice(0, 60)}）`)
+      return
+    }
+    if (PNPM_URL_SPEC_RE.test(spec)) {
+      skipped.push(`${pkg}（非 registry 版本，不在 OSV 坐标覆盖内：${spec.slice(0, 60)}）`)
+      return
+    }
+    const version = stripPeerSuffix(spec)
+    if (/^\d+\.\d+\.\d+/.test(version)) deps.push({ ecosystem: 'npm', package: pkg, version, direct })
+    else skipped.push(`${pkg}（${spec.slice(0, 60)}）`)
+  }
+
+  let section = ''
+  let group = ''
+  let importPkg = ''
+  let sawImporters = false
+  let sawPackages = false
+
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const ind = indentOf(line)
+    if (ind === 0) {
+      section = yamlLineKey(line)
+      group = ''
+      importPkg = ''
+      continue
+    }
+
+    if (section === 'importers') {
+      sawImporters = true
+      if (ind === 2 && trimmed.endsWith(':')) {
+        meta.importers += 1
+        group = ''
+        importPkg = ''
+        continue
+      }
+      if (ind === 4 && trimmed.endsWith(':')) {
+        const g = yamlLineKey(line)
+        group = /^(dependencies|devDependencies|optionalDependencies)$/.test(g) ? g : ''
+        importPkg = ''
+        continue
+      }
+      if (group) {
+        if (ind === 6) {
+          // v6 内联写法：foo: 1.0.0(bar@2.0.0)
+          const inline = /^(['"]?[^'":]+['"]?):\s+(\S.*)$/.exec(trimmed)
+          if (inline) {
+            pushVersion(inline[1].replace(/^['"]|['"]$/g, ''), inline[2], true)
+            continue
+          }
+          if (trimmed.endsWith(':')) {
+            importPkg = yamlLineKey(line)
+            continue
+          }
+        }
+        if (importPkg && ind === 8) {
+          // v9 写法：包名块下 specifier / version 两行
+          const m = /^(specifier|version):\s+(.+)$/.exec(trimmed)
+          if (m && m[1] === 'version') pushVersion(importPkg, m[2], true)
+        }
+      }
+      continue
+    }
+
+    if (section === 'packages') {
+      if (
+        ind === 2 &&
+        (trimmed.endsWith(':') || /:\s*\{\s*\}\s*$/.test(trimmed)) &&
+        !/^(requires|transitivePeerDependencies|dev|optional):/.test(trimmed)
+      ) {
+        sawPackages = true
+        const parts = splitPnpmKey(yamlLineKey(line))
+        if (!parts) {
+          skipped.push(`无法解析的 packages 键：${yamlLineKey(line).slice(0, 60)}`)
+          continue
+        }
+        pushVersion(parts.name, parts.version, false)
+      }
+    }
+  }
+  if (!sawPackages) {
+    skipped.push('pnpm-lock.yaml 未找到 packages 段：可能不是 pnpm lockfile，或版本格式不受支持')
+  }
+  return {
+    deps,
+    skipped,
+    meta: {
+      ...meta,
+      localDeps,
+      local: localDeps.length,
+      importers: meta.importers || (sawImporters ? 1 : 0),
+    },
+    parents: collectPnpmParents(text),
+  }
+}
+
+/** 解析 yarn 描述符 `name@range`（支持 `@scope/name`、`npm:` 协议与 `npm:alias@range` 别名）。 */
+function parseYarnDescriptor(rawDesc) {
+  const d = String(rawDesc ?? '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+  if (!d) return null
+  const at = d.startsWith('@') ? d.indexOf('@', 1) : d.indexOf('@')
+  if (at <= 0) return { name: d, range: '' }
+  let name = d.slice(0, at)
+  let range = d.slice(at + 1)
+  if (range.startsWith('npm:')) {
+    const inner = range.slice(4)
+    const alias = /^(@?[^@\s]+)@(.+)$/.exec(inner)
+    if (alias && !/^[\^~<>=*\d]/.test(inner)) {
+      name = alias[1]
+      range = alias[2]
+    } else {
+      range = inner
+    }
+  }
+  return { name, range }
+}
+
+/** 反查 yarn.lock 各包的引入方（v1 与 berry 的 dependencies / optionalDependencies 块）。 */
+function collectYarnParents(text) {
+  const parents = {}
+  let entry = null
+  let inDeps = false
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const ind = line.length - line.trimStart().length
+    if (ind === 0) {
+      inDeps = false
+      entry = null
+      if (!trimmed.endsWith(':')) continue
+      const header = trimmed.replace(/:\s*$/, '')
+      if (/^__metadata$/.test(header)) continue
+      const desc = parseYarnDescriptor(header.split(',')[0])
+      entry = desc?.name ?? null
+      continue
+    }
+    if (!entry) continue
+    if (ind === 2) {
+      inDeps = /^(dependencies|optionalDependencies):\s*$/.test(trimmed)
+      continue
+    }
+    if (inDeps && ind >= 4) {
+      let child = ''
+      const berry = /^(['"]?)(@?[^:'"\s]+)\1:\s*(.+)$/.exec(trimmed)
+      if (berry) {
+        child = berry[2]
+      } else {
+        const v1 = /^['"]?(@?[^'"\s]+)['"]?\s+['"]/.exec(trimmed)
+        if (v1) child = v1[1]
+      }
+      if (child) addParent(parents, child, entry)
+    }
+  }
+  return parents
+}
+
+/**
+ * yarn.lock 窄解析器（零依赖），支持 Yarn Classic（v1）与 Yarn Berry（v2+）。
+ * - v1：`name@^1.0.0, name@>=1:` 头部 + 缩进 2 的 `version "x.y.z"`
+ * - berry：`"name@npm:^1.0.0":` + 缩进 2 的 `version: x.y.z`；`__metadata:` 跳过
+ * - 两种格式都没有根依赖清单，直接/传递无法区分 → meta.direct = null
+ * - workspace:/link:/file:/portal: 记为本地包；git / tarball 无版本时落 skipped
+ */
+const YARN_REGISTRY_RE = /^https?:\/\/registry\.(?:yarnpkg\.com|npmjs\.org)\//
+const YARN_REMOTE_RE = /^(https?:|git\+|git:|github:|gitlab:|bitbucket:|ssh:)/
+
+function parseYarnLock(text) {
+  const lines = text.split(/\r?\n/)
+  const isBerry =
+    lines.some((line) => /^__metadata:\s*$/.test(line)) || lines.some((line) => /^\s{2,}version:\s/.test(line))
+  const lockLabel = isBerry ? 'yarn.lock berry' : 'yarn.lock v1'
+  const deps = []
+  const skipped = []
+  const localDeps = []
+  let current = null
+
+  const flush = () => {
+    if (!current) return
+    const cur = current
+    current = null
+    const first = cur.descriptors[0]
+    if (!first) return
+    if (cur.local) {
+      localDeps.push(`${first.name}（${cur.local.slice(0, 60)}）`)
+      return
+    }
+    if (cur.remote) {
+      skipped.push(`${first.name}（非 registry 版本，不在 OSV 坐标覆盖内：${cur.remote.slice(0, 60)}）`)
+      return
+    }
+    if (cur.resolvedUrl && !YARN_REGISTRY_RE.test(cur.resolvedUrl)) {
+      skipped.push(`${first.name}（非 registry 来源，不在 OSV 坐标覆盖内：${cur.resolvedUrl.slice(0, 60)}）`)
+      return
+    }
+    const version = String(cur.version ?? '').trim()
+    if (!/^\d+\.\d+\.\d+/.test(version)) {
+      skipped.push(`${first.name}（${version || '缺少 version 字段'}）`)
+      return
+    }
+    deps.push({ ecosystem: 'npm', package: first.name, version })
+  }
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const ind = line.length - line.trimStart().length
+    if (ind === 0) {
+      flush()
+      if (!trimmed.endsWith(':')) continue
+      if (/^__metadata:/.test(trimmed)) {
+        current = { skip: true, descriptors: [] }
+        continue
+      }
+      const header = trimmed.replace(/:\s*$/, '')
+      const descriptors = header.split(',').map(parseYarnDescriptor).filter(Boolean)
+      const localDesc = descriptors.find((d) => /^(workspace:|link:|file:|portal:)/.test(d.range))
+      const remoteDesc = descriptors.find((d) => YARN_REMOTE_RE.test(d.range))
+      current = {
+        descriptors,
+        version: '',
+        local: localDesc ? localDesc.range : '',
+        remote: remoteDesc ? remoteDesc.range : '',
+        resolvedUrl: '',
+      }
+      continue
+    }
+    if (!current || current.skip) continue
+    if (ind <= 2) {
+      const v1 = /^version\s+"([^"]+)"/.exec(trimmed)
+      const v2 = /^version:\s*['"]?([^'"\s]+)['"]?/.exec(trimmed)
+      if (v1) {
+        current.version = v1[1]
+        continue
+      }
+      if (v2) {
+        current.version = v2[1]
+        continue
+      }
+      const res = /^resolved\s+"([^"]+)"/.exec(trimmed)
+      if (res) current.resolvedUrl = res[1]
+    }
+  }
+  flush()
+  if (deps.length === 0 && skipped.length === 0 && localDeps.length === 0) {
+    skipped.push('yarn.lock 未解析出任何依赖条目：可能格式不受支持')
+  }
+  return {
+    deps,
+    skipped,
+    meta: { lockLabel, direct: null, transitive: 0, localDeps, local: localDeps.length },
+    parents: collectYarnParents(text),
+  }
+}
+
+/**
+ * Cargo.lock 窄解析器：只取 `[[package]]` 块里的 name / version / source。
+ * - registry+ / sparse+ 来源 → crates.io 生态，按 name@version 查询（同名多版本都保留）
+ * - git+ 来源 → skipped（非 registry）；无 source（本地路径依赖 / 工作区根包）→ localDeps
+ */
+function parseCargoLock(text) {
+  const deps = []
+  const skipped = []
+  const localDeps = []
+  const blocks = []
+  let cur = null
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    if (/^\[\[package\]\]$/.test(line)) {
+      cur = {}
+      blocks.push(cur)
+      continue
+    }
+    if (line.startsWith('[')) {
+      cur = null
+      continue
+    }
+    if (!cur) continue
+    const m = /^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"/.exec(line)
+    if (m) cur[m[1]] = m[2]
+  }
+  if (blocks.length === 0) {
+    throw new Error('无法识别 Cargo.lock：未找到 [[package]] 段，请确认文件由 cargo 生成')
+  }
+  for (const pkg of blocks) {
+    const name = String(pkg.name ?? '').trim()
+    const version = String(pkg.version ?? '').trim()
+    if (!name) continue
+    const source = String(pkg.source ?? '').trim()
+    if (!version) {
+      skipped.push(`${name}（缺少 version 字段）`)
+      continue
+    }
+    if (!source) {
+      localDeps.push(`${name}（本地包/工作区，${version}）`)
+      continue
+    }
+    if (/^(registry\+|sparse\+)/.test(source)) {
+      if (/^\d+\.\d+\.\d+/.test(version)) deps.push({ ecosystem: 'crates.io', package: name, version })
+      else skipped.push(`${name}（${version}）`)
+      continue
+    }
+    skipped.push(`${name}（非 registry 来源，不在 OSV 坐标覆盖内：${source.slice(0, 60)}）`)
+  }
+  return {
+    deps,
+    skipped,
+    meta: { lockLabel: 'Cargo.lock', direct: null, transitive: 0, localDeps, local: localDeps.length },
+  }
+}
+
+/**
+ * go.mod 窄解析器：只解析 require 段（块内与单行），忽略 replace / exclude / retract。
+ * - `// indirect` 是唯一自带直接/传递标记的格式：direct = !indirect
+ * - 版本保留 `v` 前缀原样（OSV 的 Go 生态同时接受 v1.9.0 与 1.9.0）
+ */
+function parseGoMod(text) {
+  const deps = []
+  const skipped = []
+  let block = ''
+  const handleRequire = (rawLine) => {
+    const m = /^(\S+)\s+(v\S+)(?:\s*\/\/\s*(.*))?$/.exec(rawLine.trim())
+    if (!m) return
+    const mod = m[1]
+    const version = m[2]
+    const indirect = /(^|\s)indirect(\s|$)/.test(m[3] ?? '')
+    if (!/^v\d+\.\d+\.\d+/.test(version)) {
+      skipped.push(`${mod}（${version}）`)
+      return
+    }
+    deps.push({ ecosystem: 'Go', package: mod, version, direct: !indirect })
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith('//')) continue
+    if (block) {
+      if (/^\)\s*(?:\/\/.*)?$/.test(trimmed)) {
+        block = ''
+        continue
+      }
+      if (block === 'require') handleRequire(trimmed)
+      continue
+    }
+    const open = /^(require|replace|exclude|retract)\s*\(\s*(?:\/\/.*)?$/.exec(trimmed)
+    if (open) {
+      block = open[1]
+      continue
+    }
+    const single = /^require\s+(\S+\s+v\S+.*)$/.exec(trimmed)
+    if (single) handleRequire(single[1])
+  }
+  if (deps.length === 0 && skipped.length === 0) {
+    skipped.push('go.mod 未解析出任何 require 依赖条目：可能格式不受支持')
+  }
+  return {
+    deps,
+    skipped,
+    meta: { lockLabel: 'go.mod', direct: 0, transitive: 0, localDeps: [], local: 0 },
+  }
+}
+
+const PARSERS = {
+  'npm-package': parsePackageJson,
+  'npm-lock': parsePackageLock,
+  'pnpm-lock': parsePnpmLock,
+  'yarn-lock': parseYarnLock,
+  'cargo-lock': parseCargoLock,
+  'go-mod': parseGoMod,
+  'requirements-txt': parseRequirements,
+}
+
+/** 按 lockfile 类型给出只读的升级/排查命令（不会执行，也不会写文件）。 */
+function lockCommands(kind, item, target) {
+  const pkg = item.package
+  const at = target ? `@${target}` : ''
+  switch (kind) {
+    case 'npm-lock':
+      return [target ? `npm install ${pkg}@${target}` : `npm install ${pkg}@latest`, 'npm audit fix']
+    case 'pnpm-lock':
+      return [target ? `pnpm update ${pkg}@${target}` : `pnpm update ${pkg}`, `pnpm why ${pkg}`]
+    case 'yarn-lock':
+      return [target ? `yarn up ${pkg}${at}` : `yarn up ${pkg}`, `yarn why ${pkg}`]
+    case 'cargo-lock':
+      return [target ? `cargo update -p ${pkg} --precise ${target}` : `cargo update -p ${pkg}`, `cargo tree -i ${pkg}`]
+    case 'go-mod': {
+      const v = target ? (target.startsWith('v') ? target : `v${target}`) : ''
+      return [v ? `go get ${pkg}@${v}` : `go get ${pkg}@latest`, `go mod why ${pkg}`]
+    }
+    default:
+      return []
+  }
+}
+
+/** 生成可直接粘贴的依赖覆盖片段（字符串，仅作参考；绝不写入文件）。 */
+function lockOverrideTemplate(kind, item, target) {
+  const version = target || '<修复版本>'
+  if (kind === 'npm-lock') return JSON.stringify({ overrides: { [item.package]: version } }, null, 2)
+  if (kind === 'pnpm-lock') return JSON.stringify({ pnpm: { overrides: { [item.package]: version } } }, null, 2)
+  if (kind === 'yarn-lock') return JSON.stringify({ resolutions: { [item.package]: version } }, null, 2)
+  return ''
+}
+
+/** 取该漏洞依赖所有漏洞里高于当前版本的最高修复版本（用于生成建议命令/覆盖片段）。 */
+function highestFixedVersion(item) {
+  const fixes = [...new Set(item.vulns.flatMap((vuln) => vuln.fixed ?? []))]
+    .map((fix) => parseSemver(fix))
+    .filter((parsed) => parsed && compareSemver(parsed, item.version) > 0)
+    .sort(compareSemver)
+  return fixes.length > 0 ? formatSemver(fixes[fixes.length - 1]) : ''
 }
 
 async function mapLimit(items, limit, worker) {
@@ -541,20 +1206,30 @@ async function mapLimit(items, limit, worker) {
 }
 
 function lockfileNote(kind, meta) {
-  if (kind !== 'npm-lock') return ''
-  const version = meta?.lockfileVersion ? ` v${meta.lockfileVersion}` : ''
+  if (!isLockKind(kind)) return ''
+  const label = meta?.lockLabel || `lockfile${meta?.lockfileVersion ? ` v${meta.lockfileVersion}` : ''}`
   const split = Number.isFinite(meta?.direct)
     ? `，直接 ${meta.direct} 个 / 传递 ${meta.transitive} 个`
     : '，含传递依赖'
-  return `（lockfile${version}${split}）`
+  const local = meta?.local > 0 ? `，本地包 ${meta.local} 个未查询` : ''
+  return `（${label}${split}${local}）`
 }
 
 function summarizeManifest(scan) {
   const { manifest, scanned, skipped, failed, vulnerable } = scan
+  const meta = scan.meta ?? {}
+  const notes = []
+  if (meta.local > 0) notes.push(`本地/工作区包 ${meta.local} 个未查询 OSV。`)
+  if (Array.isArray(meta.rangeDeps) && meta.rangeDeps.length > 0) {
+    notes.push(`其中 ${meta.rangeDeps.length} 个为范围声明（>= / >），按下界版本查询。`)
+  }
+  if (meta.unlocated) notes.push('范围声明无法定位实际版本，请扫描同目录 lockfile。')
+  if (meta.suggestion) notes.push(`${meta.suggestion}。`)
   const head =
-    `扫描 ${manifest}${lockfileNote(scan.kind, scan.meta)}：解析 ${scanned} 个依赖` +
-    (skipped.length > 0 ? `，跳过 ${skipped.length} 个无法确定精确版本的条目` : '') +
-    '。'
+    `扫描 ${manifest}${lockfileNote(scan.kind, meta)}：解析 ${scanned} 个依赖` +
+    (skipped.length > 0 ? `，跳过 ${skipped.length} 个无法定位精确版本或非 registry 的条目` : '') +
+    '。' +
+    notes.join('')
   const failNote = failed.length > 0 ? `另有 ${failed.length} 个依赖查询失败。` : ''
   if (vulnerable.length === 0) {
     return `${head}${failNote}未发现公开已知漏洞（仅代表 OSV 暂无记录，不等于绝对安全）。`
@@ -597,7 +1272,7 @@ function riskComparePackages(a, b) {
 export const vulnScanManifestTool = {
   name: 'vuln_scan_manifest',
   description:
-    '批量扫描项目依赖清单文件（package.json、package-lock.json / npm-shrinkwrap.json、requirements.txt），逐项查询 OSV 公开漏洞库，并用 EPSS 与 CISA KEV 排出风险优先级（KEV 已利用 > 严重度 > EPSS），返回存在已知漏洞的依赖、严重度与修复版本。扫描 package-lock.json 时解析实际安装版本，覆盖直接依赖与传递依赖（自动区分直接/传递并统计数量）。当用户想检查整个项目或仓库的依赖是否安全、做一次依赖体检、或想知道传递依赖有没有漏洞时调用。只读取本地清单并查询公开漏洞情报，不修改文件、不扫描网络目标。',
+    '批量扫描项目依赖清单与 lockfile（package.json、package-lock.json / npm-shrinkwrap.json、pnpm-lock.yaml、yarn.lock、Cargo.lock、go.mod、requirements.txt），逐项查询 OSV 公开漏洞库，并用 EPSS 与 CISA KEV 排出风险优先级（KEV 已利用 > 严重度 > EPSS），返回存在已知漏洞的依赖、严重度与修复版本。扫描 lockfile 时解析实际安装版本，覆盖直接依赖与传递依赖（npm/pnpm/go.mod 自动区分直接/传递并统计数量，yarn.lock 无法区分时标注「含传递依赖」）；锁文件命中项还会反查引入方（parents），并给出对应包管理器的升级命令（commands）与依赖覆盖片段（overrideTemplate，只读，不修改文件）。扫描 package.json 时 `^`/`~`/`>=`/`>` 按下界版本查询，`*`/`latest`/`x` 等无法定位的列入跳过项，`workspace:`/`link:`/`file:` 本地包不查询 OSV；若同目录存在 package-lock.json / pnpm-lock.yaml / yarn.lock 会提示改扫。当用户想检查整个项目或仓库的依赖是否安全、做一次依赖体检、或想知道传递依赖有没有漏洞时调用。只读取本地清单并查询公开漏洞情报，不修改文件、不扫描网络目标。',
   parameters: {
     type: 'object',
     properties: {
@@ -617,6 +1292,7 @@ export const vulnScanManifestTool = {
         text: { type: 'string' },
         manifest: { type: 'string' },
         kind: { type: 'string' },
+        meta: { type: 'object', additionalProperties: true },
         scanned: { type: 'number' },
         skipped: { type: 'array', items: { type: 'string' } },
         failed: { type: 'array', items: { type: 'string' } },
@@ -631,12 +1307,15 @@ export const vulnScanManifestTool = {
               ecosystem: { type: 'string' },
               severity: { type: 'string' },
               vulns: { type: 'array', items: VULN_SCHEMA },
+              parents: { type: 'array', items: { type: 'string' } },
+              commands: { type: 'array', items: { type: 'string' } },
+              overrideTemplate: { type: 'string' },
             },
             required: ['package', 'version', 'ecosystem', 'severity', 'vulns'],
           },
         },
       },
-      required: ['text', 'manifest', 'kind', 'scanned', 'skipped', 'failed', 'vulnerable'],
+      required: ['text', 'manifest', 'kind', 'meta', 'scanned', 'skipped', 'failed', 'vulnerable'],
     },
     render: (_args, value) => [{ type: 'text', text: value.text }],
     presentationMeta: (_args, value) => ({
@@ -659,6 +1338,7 @@ export const vulnScanManifestTool = {
       text: summarizeManifest(scan),
       manifest: scan.manifest,
       kind: scan.kind,
+      meta: scan.meta,
       scanned: scan.scanned,
       skipped: scan.skipped,
       failed: scan.failed,
@@ -676,7 +1356,7 @@ export async function runScan(rawPathArg, signal) {
   const kind = detectManifestKind(manifest)
   if (!kind) {
     throw new Error(
-      '暂不支持的清单格式：目前支持 package.json、package-lock.json、npm-shrinkwrap.json、requirements*.txt（yarn.lock / pnpm-lock.yaml 暂不支持）',
+      '暂不支持的清单格式：目前支持 package.json、package-lock.json、npm-shrinkwrap.json、pnpm-lock.yaml、yarn.lock、Cargo.lock、go.mod、requirements*.txt（pom.xml、go.sum、composer.lock、Gemfile.lock 仍不支持）',
     )
   }
   let content
@@ -687,19 +1367,25 @@ export async function runScan(rawPathArg, signal) {
   }
   let parsed
   try {
-    parsed =
-      kind === 'requirements-txt'
-        ? parseRequirements(content)
-        : kind === 'npm-package'
-          ? parsePackageJson(content)
-          : parsePackageLock(content)
+    parsed = PARSERS[kind](content)
   } catch (error) {
     throw new Error(`解析清单文件失败：${error?.message ?? error}`)
   }
   let deps = uniqueDeps(parsed.deps)
-  const skipped = [...parsed.skipped]
-  const meta = parsed.meta ? { ...parsed.meta } : {}
-  if (kind === 'npm-lock') {
+  const skipped = [...new Set(parsed.skipped)]
+  const meta = { ...(parsed.meta ?? {}) }
+  meta.localDeps = Array.isArray(meta.localDeps) ? meta.localDeps : []
+  meta.local = meta.localDeps.length
+  meta.rangeDeps = deps
+    .filter((dep) => dep.rangeSpec)
+    .map((dep) => `${dep.package}@${dep.version}（声明：${dep.rangeSpec}，按下界查询）`)
+  if (kind === 'npm-package') {
+    const beside = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'].find((name) =>
+      existsSync(join(dirname(manifest), name)),
+    )
+    if (beside) meta.suggestion = `检测到同目录 ${beside}，建议改扫它以获得实际安装版本与传递依赖`
+  }
+  if (isLockKind(kind)) {
     if (meta.direct === null) {
       meta.transitive = deps.length
     } else {
@@ -708,10 +1394,11 @@ export async function runScan(rawPathArg, signal) {
       meta.transitive = deps.length - directCount
     }
   }
-  const limit = kind === 'npm-lock' ? MAX_LOCK_DEPS : MAX_DEPS
+  const limit = isLockKind(kind) ? MAX_LOCK_DEPS : MAX_DEPS
   if (deps.length > limit) {
-    skipped.push(`其余 ${deps.length - limit} 个依赖超出单次扫描上限（${limit}），已截断`)
-    deps = deps.slice(0, limit)
+    const total = deps.length
+    deps = truncateDeps(deps, limit)
+    skipped.push(`其余 ${total - limit} 个依赖超出单次扫描上限（${limit}），已截断（已优先保留直接依赖）`)
   }
   const results = await queryOsvDeps(deps, signal)
   const allVulns = results.flatMap((item) => (item.error ? [] : item.vulns))
@@ -746,6 +1433,14 @@ export async function runScan(rawPathArg, signal) {
     })
   }
   vulnerable.sort(riskComparePackages)
+  if (isLockKind(kind)) {
+    for (const item of vulnerable) {
+      item.parents = lookupParents(parsed.parents, item).slice(0, 20)
+      const target = highestFixedVersion(item)
+      item.commands = lockCommands(kind, item, target)
+      item.overrideTemplate = lockOverrideTemplate(kind, item, target)
+    }
+  }
   return { manifest, kind, meta, scanned: deps.length, skipped, failed, vulnerable, clean }
 }
 
@@ -780,19 +1475,25 @@ export function buildMarkdown(scan) {
   )
   const kevDeps = scan.vulnerable.filter((item) => item.vulns.some((vuln) => vuln.inKev)).length
 
-  const lockDetail =
-    scan.kind === 'npm-lock'
-      ? `，lockfile${scan.meta?.lockfileVersion ? ` v${scan.meta.lockfileVersion}` : ''}` +
-        (Number.isFinite(scan.meta?.direct)
-          ? `，直接依赖 ${scan.meta.direct} 个 / 传递依赖 ${scan.meta.transitive} 个`
-          : '，含传递依赖')
-      : ''
+  const meta = scan.meta ?? {}
+  const lockDetail = isLockKind(scan.kind)
+    ? `，${meta.lockLabel || `lockfile${meta.lockfileVersion ? ` v${meta.lockfileVersion}` : ''}`}` +
+      (Number.isFinite(meta.direct)
+        ? `，直接依赖 ${meta.direct} 个 / 传递依赖 ${meta.transitive} 个`
+        : '，含传递依赖') +
+      (meta.local > 0 ? `，本地包 ${meta.local} 个未查询` : '')
+    : ''
   lines.push('# 依赖漏洞扫描报告', '')
   lines.push(`- 生成时间：${generatedAt.toISOString().replace('T', ' ').replace(/\.\d+Z$/, '')} UTC`)
   lines.push(`- 依赖清单：\`${scan.manifest}\`（${scan.kind}${lockDetail}）`)
   lines.push(`- 解析依赖：${scan.scanned} 个（命中 ${scan.vulnerable.length} 个，未命中 ${scan.clean.length} 个，查询失败 ${scan.failed.length} 个）`)
   lines.push(`- 命中漏洞：共 ${totalVulns} 条（按依赖条目计），其中 CISA KEV ${kevVulns} 条，涉及 ${kevDeps} 个依赖`)
-  lines.push(`- 跳过条目：${scan.skipped.length} 个（无法确定精确版本）`)
+  lines.push(`- 跳过条目：${scan.skipped.length} 个（无法定位精确版本或非 registry 版本）`)
+  if (Array.isArray(meta.rangeDeps) && meta.rangeDeps.length > 0) {
+    lines.push(`- 范围声明：${meta.rangeDeps.length} 个（按下界版本查询，清单见文末）`)
+  }
+  if (meta.local > 0) lines.push(`- 本地/工作区包：${meta.local} 个（未查询 OSV）`)
+  if (meta.suggestion) lines.push(`- 提示：${meta.suggestion}`)
   lines.push('')
   lines.push('> 排序规则：**CISA KEV 已利用 > 严重度（CVSS）> EPSS（被利用概率）**。EPSS 取值 0~1，越高表示未来 30 天越可能被利用。')
   lines.push('')
@@ -819,6 +1520,20 @@ export function buildMarkdown(scan) {
       lines.push(`### ${index + 1}. ${item.package}@${item.version}`, '')
       lines.push(`- 生态：${item.ecosystem}；最高严重度：${item.severity}；漏洞 ${item.vulns.length} 条（KEV ${item.vulns.filter((vuln) => vuln.inKev).length} 条）`)
       lines.push(`- 建议升级到：${fixes.length > 0 ? fixes.slice(0, 3).join(' / ') + (fixes.length > 3 ? ' 等' : '') : '暂无修复版本，需评估替代方案或缓解措施'}`)
+      if (Array.isArray(item.parents) && item.parents.length > 0) {
+        lines.push(
+          `- 引入方（反查自 lockfile）：${item.parents
+            .slice(0, 10)
+            .map((name) => mdCell(name, 80))
+            .join('、')}${item.parents.length > 10 ? ` 等 ${item.parents.length} 个` : ''}`,
+        )
+      }
+      if (Array.isArray(item.commands) && item.commands.length > 0) {
+        lines.push(`- 建议命令：${item.commands.map((cmd) => `\`${cmd}\``).join(' / ')}`)
+      }
+      if (item.overrideTemplate) {
+        lines.push('- 依赖覆盖片段（仅供参考，不会自动写入文件）：', '', '```json', item.overrideTemplate, '```')
+      }
       lines.push('')
       lines.push('| 编号 | CVE | 严重度 | CVSS | EPSS | KEV | 修复版本 | 摘要 |')
       lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |')
@@ -857,12 +1572,34 @@ export function buildMarkdown(scan) {
     lines.push('')
   }
 
+  const localDeps = Array.isArray(meta.localDeps) ? meta.localDeps : []
+  if (localDeps.length > 0) {
+    lines.push('## 本地 / 工作区包（未查询 OSV）', '')
+    for (const item of localDeps) lines.push(`- \`${mdCell(item, 140)}\``)
+    lines.push('')
+  }
+
+  const rangeDeps = Array.isArray(meta.rangeDeps) ? meta.rangeDeps : []
+  if (rangeDeps.length > 0) {
+    lines.push('## 范围声明（按下界版本查询）', '')
+    for (const item of rangeDeps) lines.push(`- ${mdCell(item, 160)}`)
+    lines.push('')
+  }
+
+  if (meta.suggestion) {
+    lines.push('## 提示', '', `- ${mdCell(meta.suggestion, 200)}`, '')
+  }
+
   lines.push('## 说明与边界', '')
   lines.push('- 数据来源：OSV（漏洞与修复版本）、FIRST EPSS（利用概率）、CISA KEV（已被真实利用清单），均为公开数据。')
-  if (scan.kind === 'npm-lock') {
+  if (isLockKind(scan.kind)) {
     lines.push('- 本次扫描对象是 lockfile，解析的是实际安装的精确版本，已覆盖直接依赖与传递依赖；结果仍以包管理器实际安装的依赖树为准。')
+    if (meta.direct === null) {
+      lines.push('- 该 lockfile 不含根依赖清单或无法可靠区分直接/传递依赖，因此只标注「含传递依赖」，不伪造直接依赖数量。')
+    }
+    lines.push('- 命中项的「引入方 / 建议命令 / 依赖覆盖片段」由本地 lockfile 反查与规则生成，仅供参考；本工具不会修改或重写任何 lockfile，请由对应包管理器执行升级。')
   } else {
-    lines.push('- 清单中 `^`、`~` 等前缀按声明的下界精确版本查询；本次结果对应清单声明版本，不一定等于实际安装解析出的版本。若存在 package-lock.json，请优先扫描 lockfile 以覆盖传递依赖。')
+    lines.push('- 清单中 `^`、`~`、`=` 前缀与 `>=`、`>` 范围声明均按下界精确版本查询；本次结果对应清单声明版本，不一定等于实际安装解析出的版本。`*`、`latest`、`x` 等无法定位实际版本的声明列入跳过项；`workspace:`、`link:`、`file:` 等本地包不查询 OSV。若存在 package-lock.json / pnpm-lock.yaml / yarn.lock，请优先扫描 lockfile 以覆盖传递依赖。')
   }
   lines.push('- 本报告只做漏洞情报汇总，不扫描任何网络目标、不验证利用；未命中不代表绝对安全。')
   lines.push('')
@@ -873,7 +1610,7 @@ export function buildMarkdown(scan) {
 export const vulnReportTool = {
   name: 'vuln_report',
   description:
-    '扫描依赖清单（package.json、package-lock.json / npm-shrinkwrap.json、requirements.txt）并生成一份 Markdown 漏洞报告文件：包含修复顺序总览表、逐条漏洞明细（CVE/GHSA、严重度、CVSS、EPSS、KEV、修复版本）、未命中依赖、跳过项与免责声明，返回报告文件路径。扫描 package-lock.json 时覆盖直接与传递依赖。当用户想要导出/保存/生成漏洞报告、要发给同事或留档时调用。只写入 .md 文件，默认写到清单所在目录。',
+    '扫描依赖清单或 lockfile（package.json、package-lock.json / npm-shrinkwrap.json、pnpm-lock.yaml、yarn.lock、Cargo.lock、go.mod、requirements.txt）并生成一份 Markdown 漏洞报告文件：包含修复顺序总览表、逐条漏洞明细（CVE/GHSA、严重度、CVSS、EPSS、KEV、修复版本）、未命中依赖、跳过项与免责声明，返回报告文件路径。扫描 lockfile 时覆盖直接与传递依赖，并对命中项给出引入方、对应包管理器的升级命令与依赖覆盖片段（只读）；扫描 package.json 时说明范围声明（>=、>）按下界查询、无法定位的版本列入跳过项，并提示同目录可改扫的 lockfile。当用户想要导出/保存/生成漏洞报告、要发给同事或留档时调用。只写入 .md 文件，默认写到清单所在目录。',
   parameters: {
     type: 'object',
     properties: {
@@ -1149,7 +1886,7 @@ async function runNpmInstall(cwd) {
 export const vulnFixTool = {
   name: 'vuln_fix',
   description:
-    '为依赖清单生成漏洞修复方案，并在用户明确确认后执行修复。默认 apply=false 为 dry-run：只扫描并返回修复计划（每个依赖从什么版本升到什么版本、是否跨大版本、将执行的命令），不修改任何文件。只有用户明确同意方案后，才可传 apply=true：先备份清单（.bak 时间戳文件），再修改 package.json 或 requirements*.txt 的版本声明，并在 install=true 时对 package.json 所在目录执行 npm install；随后自动复扫对比漏洞数。不支持直接改 lockfile（lockfile 由包管理器维护）。不允许在未确认时直接 apply。',
+    '为依赖清单生成漏洞修复方案，并在用户明确确认后执行修复。默认 apply=false 为 dry-run：只扫描并返回修复计划（每个依赖从什么版本升到什么版本、是否跨大版本、将执行的命令），不修改任何文件。只有用户明确同意方案后，才可传 apply=true：先备份清单（.bak 时间戳文件），再修改 package.json 或 requirements*.txt 的版本声明，并在 install=true 时对 package.json 所在目录执行 npm install；随后自动复扫对比漏洞数。不支持直接改 lockfile（package-lock.json、npm-shrinkwrap.json、pnpm-lock.yaml、yarn.lock、Cargo.lock、go.mod 由对应包管理器维护；请先用 vuln_scan_manifest 查看引入方与升级命令，再用 npm audit fix / pnpm update / yarn up / cargo update / go get 升级）。不允许在未确认时直接 apply。',
   parameters: {
     type: 'object',
     properties: {
@@ -1254,20 +1991,38 @@ export const vulnFixTool = {
     const manifest = resolve(rawPath)
     const kind = detectManifestKind(manifest)
     if (!kind) {
-      throw new Error('暂不支持的清单格式：目前支持 package.json、requirements*.txt（lockfile 请用 vuln_scan_manifest 扫描）')
-    }
-    if (kind === 'npm-lock') {
       throw new Error(
-      'vuln_fix 不能直接修改 lockfile：请对同目录的 package.json 执行修复并运行 npm install，或在该目录运行 npm audit fix，由包管理器生成新的 lockfile',
-    )
+        '暂不支持的清单格式：目前支持 package.json、requirements*.txt（lockfile 请用 vuln_scan_manifest 扫描）',
+      )
+    }
+    if (isLockKind(kind)) {
+      const hint =
+        {
+          'npm-lock':
+            '请对同目录的 package.json 执行修复并运行 npm install，或在该目录运行 npm audit fix，由 npm 生成新的 lockfile',
+          'pnpm-lock':
+            '请对同目录的 package.json 执行修复并运行 pnpm install，或运行 pnpm update <包名>（可用 pnpm why <包名> 查看引入路径），由 pnpm 生成新的 lockfile',
+          'yarn-lock':
+            '请对同目录的 package.json 执行修复并运行 yarn install，或运行 yarn up <包名>（Yarn 2+）/ yarn upgrade <包名>（Yarn 1），由 yarn 生成新的 lockfile',
+          'cargo-lock':
+            '请在 Cargo 项目运行 cargo update -p <包名>（或修改 Cargo.toml 后 cargo update），由 cargo 生成新的 Cargo.lock',
+          'go-mod':
+            '请在 Go 模块目录运行 go get <模块路径>@<修复版本> 后执行 go mod tidy，由 go 命令更新 go.mod / go.sum',
+        }[kind] ?? '请由对应的包管理器执行升级'
+      throw new Error(`vuln_fix 不能直接修改 lockfile：${hint}`)
     }
     const scan = await runScan(manifest, exec?.signal)
     const { plan, manual } = await buildFixPlan(scan, exec?.signal)
     const beforeVulnerable = scan.vulnerable.length
     const beforeVulnCount = scan.vulnerable.reduce((sum, item) => sum + item.vulns.length, 0)
     const dir = dirname(manifest)
+    // 显式白名单：只有 package.json 与 requirements*.txt 走改写分支，其余类型一律拒绝，绝不落入任何改写函数
+    const writeMode = kind === 'npm-package' ? 'package-json' : kind === 'requirements-txt' ? 'requirements' : null
+    if (!writeMode) {
+      throw new Error(`vuln_fix 不支持改写该类型的清单：${kind}（仅支持 package.json 与 requirements*.txt）`)
+    }
     const commands =
-      kind === 'npm-package'
+      writeMode === 'package-json'
         ? [`cd "${dir}"`, 'npm install --no-audit --no-fund']
         : [`cd "${dir}"`, `pip install -r ${basename(manifest)}`]
 
@@ -1280,9 +2035,9 @@ export const vulnFixTool = {
       backupPath = `${manifest}.bak-${stampOf()}`
       await copyFile(manifest, backupPath)
       const changed =
-        kind === 'npm-package' ? await rewritePackageJson(manifest, plan) : await rewriteRequirements(manifest, plan)
+        writeMode === 'package-json' ? await rewritePackageJson(manifest, plan) : await rewriteRequirements(manifest, plan)
       applied = changed
-      if (changed && kind === 'npm-package' && install) {
+      if (changed && writeMode === 'package-json' && install) {
         installRan = true
         const result = await runNpmInstall(dir)
         installOk = result.ok

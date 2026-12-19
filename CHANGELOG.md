@@ -1,5 +1,21 @@
 # 更新日志
 
+## v0.14.0
+
+- **lockfile 生态扩展（零依赖、内置窄解析器，不执行任何外部包管理器命令）**：
+  - 新增 `pnpm-lock.yaml` / `pnpm-lock.yml`（lockfileVersion 6.x / 9.x）：只解析 `packages:` + `importers:`（`snapshots:` 键与 packages 重复，跳过避免重复计数）；剥离 `(peer@x)` 后缀并去重；`importers` 三个依赖组都记为直接依赖；`link:` / `file:` / `workspace:` 记入 `localDeps`，tarball / git URL 落 `skipped`（标注非 registry）。
+  - 新增 `yarn.lock`（Yarn Classic v1 与 Berry v2+）：解析多行描述符与 `version "…"` / `version: …`；`workspace:` / `link:` / `file:` 本地包单列；git / tarball 等非 registry 来源落 `skipped`；两种格式均无根依赖清单，`meta.direct = null`、显示「含传递依赖」，不伪造直接依赖数量。
+  - 新增 `Cargo.lock`：按 `crates.io` 生态查询，同名多版本都保留；`git+` 落 `skipped`，无 `source` 的本地/工作区包记入 `localDeps`；`meta.direct = null`。
+  - 新增 `go.mod`：只解析 `require` 块与单行 `require`，忽略 `replace` / `exclude` / `retract`；`// indirect` 标记传递依赖；版本保留 `v` 前缀按 `Go` 生态查询。
+  - 启用清单 `detectManifestKind` 并抽出 `isLockKind()`，扫描分发、直接/传递统计、上限、报告文案与 `vuln_fix` 拒绝分支统一走 lockfile 判定；仍不支持 `pom.xml`、`go.sum`、`composer.lock`、`Gemfile.lock`。
+- **版本表达语义修正（`package.json`）**：`>=1.2.3`、`>1.2.3`、`>=1.2.3 <2.0.0` 等范围声明抽出下界版本查询并标注（`meta.rangeDeps`、摘要、报告「范围声明（按下界版本查询）」）；`*` / `latest` / `x` / 空声明跳过并在摘要提示「范围声明无法定位实际版本，请扫描同目录 lockfile」；`workspace:` / `link:` / `file:` / `portal:` / `catalog:` 记入 `meta.localDeps`（不再污染 `skipped`）；`git+…` / tarball / `github:` / `npm:` 别名落 `skipped` 并标注「非 registry 版本，不在 OSV 坐标覆盖内」；扫描 `package.json` 时若同目录存在 `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock`，通过 `meta.suggestion` 与摘要提示改扫。
+- **扫描上限与去重**：`MAX_LOCK_DEPS` 600 → 1500；截断前先排序（直接依赖优先，其余按包名/版本），提示「已优先保留直接依赖」；`uniqueDeps` 对 `Go` / `crates.io` / `Maven` 保留大小写，npm / PyPI 不区分。新增导出 `truncateDeps(deps, limit)` 供测试与复用。
+- **lockfile 命中项只读增强**（`vuln_scan_manifest` / `vuln_report`）：来自 lockfile 的 `vulnerable` 条目新增 `parents`（从 pnpm `snapshots`、npm `packages[*].dependencies` / v1 嵌套树、yarn 依赖块反查引入方；无父信息返回空数组）、`commands`（对应包管理器只读命令：`pnpm update` + `pnpm why`、`npm install` + `npm audit fix`、`yarn up` + `yarn why`、`cargo update -p` + `cargo tree -i`、`go get` + `go mod why`）与 `overrideTemplate`（`overrides` / `pnpm.overrides` / `resolutions` JSON 片段，只作为字符串返回，绝不写入文件）。`vuln_scan_manifest` 输出新增 `meta` 字段并在 schema 中声明。
+- `vuln_fix` 边界：对 `npm-lock` / `pnpm-lock` / `yarn-lock` / `cargo-lock` / `go-mod` 一律抛出「不能直接修改 lockfile」并给出对应包管理器命令，磁盘文件 mtime 不变；改写分支改为显式白名单（仅 `npm-package` / `requirements-txt`）。`vuln_scan_manifest` / `vuln_report` / `vuln_fix` 的描述同步新格式与只读增强。
+- CLI：目录自动选择顺序改为 `package-lock.json` → `pnpm-lock.yaml` → `yarn.lock` → `npm-shrinkwrap.json` → `package.json` → `Cargo.lock` → `go.mod` → `requirements.txt`；`scan --format json` 新增 `meta`；帮助文案与 `selftest` 项数同步。
+- 新增夹具 `examples/fixtures/`：`pnpm-v9`、`pnpm-v6`、`yarn-v1`、`yarn-berry`、`cargo`、`go`。
+- 自检扩到 30 项（新增 [26] pnpm v9/v6、[27] yarn v1/berry、[28] Cargo.lock 与 go.mod、[29] lockfile 只读增强与 `vuln_fix` 拒绝边界、[30] 截断排序与大小写去重；改写 [14] 为版本表达语义与同目录 lockfile 提示）。
+
 ## v0.13.0
 
 - **范围缺口闭环（不再静默跳过公网目标）**：

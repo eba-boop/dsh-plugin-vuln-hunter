@@ -4,15 +4,16 @@
  */
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename as basenameOf, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { apply, collectPortRisks } from '../index.js'
+import { apply, buildMarkdown, collectPortRisks, runScan, truncateDeps } from '../index.js'
 
 const fixture = (name) => fileURLToPath(new URL(`../examples/vulnerable-app/${name}`, import.meta.url))
+const newFixture = (rel) => fileURLToPath(new URL(`../examples/fixtures/${rel}`, import.meta.url))
 
 const registered = []
 const toolsService = {
@@ -86,17 +87,28 @@ function assertMatchesOutputSchema(value) {
 function assertMatchesScanSchema(value) {
   assert.deepEqual(
     Object.keys(value).sort(),
-    ['failed', 'kind', 'manifest', 'scanned', 'skipped', 'text', 'vulnerable'],
+    ['failed', 'kind', 'manifest', 'meta', 'scanned', 'skipped', 'text', 'vulnerable'],
   )
   assert.equal(typeof value.text, 'string')
   assert.equal(typeof value.manifest, 'string')
   assert.equal(typeof value.kind, 'string')
+  assert.equal(typeof value.meta, 'object')
   assert.equal(typeof value.scanned, 'number')
   assert.ok(Array.isArray(value.skipped))
   assert.ok(Array.isArray(value.failed))
   assert.ok(Array.isArray(value.vulnerable))
   for (const item of value.vulnerable) {
-    assert.deepEqual(Object.keys(item).sort(), ['ecosystem', 'package', 'severity', 'version', 'vulns'])
+    const keys = Object.keys(item).sort()
+    const baseKeys = ['ecosystem', 'package', 'severity', 'version', 'vulns']
+    for (const key of baseKeys) assert.ok(keys.includes(key), `vulnerable 项缺少字段 ${key}`)
+    const extras = keys.filter((key) => !baseKeys.includes(key))
+    assert.ok(
+      extras.every((key) => ['commands', 'overrideTemplate', 'parents'].includes(key)),
+      `vulnerable 项出现未声明字段：${extras.join(',')}`,
+    )
+    if ('parents' in item) assert.ok(Array.isArray(item.parents) && item.parents.every((p) => typeof p === 'string'))
+    if ('commands' in item) assert.ok(Array.isArray(item.commands) && item.commands.every((c) => typeof c === 'string'))
+    if ('overrideTemplate' in item) assert.equal(typeof item.overrideTemplate, 'string')
     for (const vuln of item.vulns) assertVulnShape(vuln)
   }
 }
@@ -150,7 +162,7 @@ assert.ok(pyScan.skipped.some((item) => item.startsWith('Django')), '带范围�
 console.log('[7] 批量扫描 requirements.txt 通过：', pyScan.text)
 
 await assert.rejects(() => scanTool.execute({ path: '' }), /需要 path 参数/)
-await assert.rejects(() => scanTool.execute({ path: fixture('package.json').replace('package.json', 'go.mod') }), /暂不支持/)
+await assert.rejects(() => scanTool.execute({ path: fixture('package.json').replace('package.json', 'pom.xml') }), /暂不支持/)
 await assert.rejects(() => scanTool.execute({ path: fixture('not-exist.json').replace('not-exist.json', 'requirements-missing.txt') }), /读取清单文件失败/)
 console.log('[8] 异常输入处理通过')
 
@@ -248,7 +260,7 @@ await assert.rejects(
 await assert.rejects(() => fixTool.execute({ path: '' }), /需要 path 参数/)
 console.log('[13] vuln_fix 边界校验通过')
 
-// [14] 范围版本写法：应跳过而不是误报；报告里应出现“跳过的条目”
+// [14] 版本表达语义：>= / > 抽出下界查询；* / latest 跳过并提示；workspace/link/file 本地包不查询；git/URL 落跳过
 const rangeDir = join(tmpdir(), `vuln-range-selftest-${Date.now()}`)
 await mkdir(rangeDir, { recursive: true })
 const rangeManifest = join(rangeDir, 'package.json')
@@ -259,7 +271,16 @@ await writeFile(
       name: 'range-fixture',
       version: '1.0.0',
       private: true,
-      dependencies: { lodash: '4.17.20', 'some-range': '>=1.0.0 <2.0.0' },
+      dependencies: {
+        lodash: '4.17.20',
+        'some-range': '>=1.0.0 <2.0.0',
+        'caret-range': '>4.17.0',
+        'star-pkg': '*',
+        'latest-pkg': 'latest',
+        'ws-pkg': 'workspace:*',
+        'link-pkg': 'link:../link-pkg',
+        'git-pkg': 'git+https://github.com/example/git-pkg.git',
+      },
     },
     null,
     2,
@@ -268,14 +289,54 @@ await writeFile(
 )
 const rangeScan = await scanTool.execute({ path: rangeManifest })
 assertMatchesScanSchema(rangeScan)
-assert.equal(rangeScan.scanned, 1, '仅 lodash 可确定精确版本')
-assert.ok(rangeScan.skipped.some((item) => item.startsWith('some-range')), '范围版本应被跳过')
-assert.ok(!rangeScan.vulnerable.some((item) => item.package === 'some-range'))
+assert.equal(rangeScan.scanned, 3, 'lodash + >= 下界（some-range@1.0.0）+ > 下界（caret-range@4.17.0）')
+assert.ok(rangeScan.vulnerable.some((item) => item.package === 'lodash' && item.version === '4.17.20'))
+assert.ok(rangeScan.skipped.some((item) => item.startsWith('star-pkg')), '* 应被跳过')
+assert.ok(rangeScan.skipped.some((item) => item.startsWith('latest-pkg')), 'latest 应被跳过')
+assert.ok(
+  rangeScan.skipped.some((item) => item.startsWith('git-pkg') && item.includes('非 registry')),
+  'git 来源应标注非 registry',
+)
+assert.ok(
+  !rangeScan.skipped.some((item) => item.startsWith('ws-pkg') || item.startsWith('link-pkg')),
+  '本地包不应进入 skipped',
+)
+assert.ok(rangeScan.meta.localDeps.some((item) => item.startsWith('ws-pkg')), 'workspace: 应记入 localDeps')
+assert.ok(rangeScan.meta.localDeps.some((item) => item.startsWith('link-pkg')), 'link: 应记入 localDeps')
+assert.equal(rangeScan.meta.local, 2)
+assert.equal(rangeScan.meta.rangeDeps.length, 2, '>= 与 > 两个范围声明按下界查询')
+assert.ok(
+  rangeScan.meta.rangeDeps.some((item) => item.includes('some-range@1.0.0') && item.includes('按下界查询')),
+  'rangeDeps 应标注声明与按下界查询',
+)
+assert.ok(rangeScan.text.includes('范围声明'), '摘要应说明范围声明按下界查询')
+assert.ok(rangeScan.text.includes('无法定位实际版本'), '存在 * / latest 时应提示扫描同目录 lockfile')
+assert.equal(rangeScan.meta.suggestion, undefined, '同目录无 lockfile 时不应有 suggestion')
 const rangeReportPath = join(rangeDir, 'report.md')
 await reportTool.execute({ path: rangeManifest, output: rangeReportPath })
-assert.ok((await readFile(rangeReportPath, 'utf8')).includes('## 跳过的条目'), '报告应列出跳过条目')
+const rangeReport = await readFile(rangeReportPath, 'utf8')
+assert.ok(rangeReport.includes('## 跳过的条目'), '报告应列出跳过条目')
+assert.ok(rangeReport.includes('## 范围声明（按下界版本查询）'), '报告应列出范围声明')
+assert.ok(rangeReport.includes('## 本地 / 工作区包（未查询 OSV）'), '报告应列出本地包')
 await rm(rangeDir, { recursive: true, force: true })
-console.log('[14] 范围版本跳过与报告跳过段通过')
+// 同目录存在 lockfile 时 package.json 扫描应提示改扫
+const besideDir = join(tmpdir(), `vuln-beside-selftest-${Date.now()}`)
+await mkdir(besideDir, { recursive: true })
+await writeFile(
+  join(besideDir, 'package.json'),
+  JSON.stringify({ name: 'beside', version: '1.0.0', dependencies: { 'left-pad': '1.3.0' } }),
+  'utf8',
+)
+await writeFile(join(besideDir, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\npackages: {}\n", 'utf8')
+const besideScan = await scanTool.execute({ path: join(besideDir, 'package.json') })
+assert.ok(
+  besideScan.meta.suggestion && besideScan.meta.suggestion.includes('pnpm-lock.yaml'),
+  '应提示同目录 pnpm-lock.yaml',
+)
+assert.ok(besideScan.meta.suggestion.includes('传递依赖'))
+assert.ok(besideScan.text.includes('建议改扫'), '摘要应输出改扫建议')
+await rm(besideDir, { recursive: true, force: true })
+console.log('[14] 版本表达语义与同目录 lockfile 提示通过：>= / > 按下界、* / latest 跳过、本地包不查询 OSV')
 
 // [15] lockfile 扫描：覆盖传递依赖，反映实际安装版本
 const lockScan = await scanTool.execute({ path: fixture('package-lock.json') })
@@ -1441,6 +1502,237 @@ await new Promise((resolvePromise) => {
 console.log(
   '[25] 常驻巡检与定时任务通过：2 轮循环 / 每轮刷新看板 / 定时任务预览 / CLI scope 与 dashboard',
 )
+
+// [26] pnpm-lock.yaml（v9 与 v6）：packages 全量、snapshots 不重复、peer 后缀剥离、本地/URL 分类、引入方反查
+const pnpmV9 = await scanTool.execute({ path: newFixture('pnpm-v9/pnpm-lock.yaml') })
+assertMatchesScanSchema(pnpmV9)
+assert.equal(pnpmV9.kind, 'pnpm-lock')
+assert.equal(pnpmV9.scanned, 6)
+assert.equal(pnpmV9.meta.lockfileVersion, 9)
+assert.equal(pnpmV9.meta.lockLabel, 'pnpm-lock v9')
+assert.equal(pnpmV9.meta.direct, 4)
+assert.equal(pnpmV9.meta.transitive, 2)
+assert.equal(pnpmV9.meta.local, 1)
+assert.ok(pnpmV9.meta.localDeps.some((item) => item.startsWith('local-pkg')))
+assert.equal(pnpmV9.skipped.length, 1, '仅 URL 版本落 skipped（snapshots 不重复计数）')
+assert.ok(pnpmV9.skipped[0].startsWith('url-pkg') && pnpmV9.skipped[0].includes('非 registry'))
+assert.ok(!pnpmV9.skipped.some((item) => item.startsWith('local-pkg')), '本地包不应进入 skipped')
+assert.ok(pnpmV9.text.includes('pnpm-lock v9'), '摘要应标注 pnpm-lock v9')
+assert.ok(pnpmV9.text.includes('直接 4 个 / 传递 2 个'), '摘要应标注直接/传递数量')
+assert.ok(pnpmV9.text.includes('本地包 1 个'))
+const pnpmZod = pnpmV9.vulnerable.find((item) => item.package === 'zod')
+assert.ok(pnpmZod && pnpmZod.version === '3.25.76', 'zod@3.25.76 应被扫出（peer 后缀已剥离）')
+assert.ok(pnpmZod.vulns.some((vuln) => vuln.id === 'GHSA-mrhx-c7xc-m3w5'))
+assert.ok(
+  !pnpmV9.vulnerable.some((item) => item.package === 'zod' && item.version === '4.6.7'),
+  'zod@4.6.7 干净，不应命中',
+)
+assert.ok(pnpmV9.vulnerable.some((item) => item.package === 'lodash' && item.version === '4.17.20'))
+assert.ok(
+  !pnpmV9.vulnerable.some((item) => item.package === 'zod' && item.version === '4.6.7') &&
+    !pnpmV9.vulnerable.some((item) => item.package === '@scope/clean') &&
+    !pnpmV9.failed.some((item) => item.startsWith('@scope/clean@') || item.startsWith('zod@4.6.7')),
+  '干净版本应被扫描且不命中',
+)
+assert.ok(pnpmZod.parents.includes('根依赖') && pnpmZod.parents.includes('@scope/parent@1.0.0'), '应反查 zod 的引入方')
+assert.ok(
+  pnpmZod.commands.some((cmd) => cmd.startsWith('pnpm update zod@')) &&
+    pnpmZod.commands.includes('pnpm why zod'),
+  '应给出 pnpm 升级与排查命令',
+)
+assert.ok(
+  pnpmZod.overrideTemplate.includes('"pnpm"') && pnpmZod.overrideTemplate.includes('"overrides"'),
+  '应给出 pnpm.overrides 片段',
+)
+const pnpmV6 = await scanTool.execute({ path: newFixture('pnpm-v6/pnpm-lock.yaml') })
+assertMatchesScanSchema(pnpmV6)
+assert.equal(pnpmV6.kind, 'pnpm-lock')
+assert.equal(pnpmV6.scanned, 2, 'v6 带前导 / 与 peer 后缀的键应正确解析为 left-pad@1.3.0 与 is-number@7.0.0')
+assert.equal(pnpmV6.meta.lockfileVersion, 6)
+assert.equal(pnpmV6.meta.lockLabel, 'pnpm-lock v6')
+assert.equal(pnpmV6.meta.direct, 1)
+assert.equal(pnpmV6.meta.transitive, 1)
+assert.equal(pnpmV6.vulnerable.length, 0)
+assert.equal(pnpmV6.failed.length, 0)
+assert.ok(pnpmV6.text.includes('直接 1 个 / 传递 1 个'), 'v6 也应正确统计直接/传递')
+const badPnpmDir = join(tmpdir(), `vuln-pnpm-bad-${Date.now()}`)
+await mkdir(badPnpmDir, { recursive: true })
+await writeFile(join(badPnpmDir, 'pnpm-lock.yaml'), "lockfileVersion: '4.0'\n", 'utf8')
+await assert.rejects(
+  () => scanTool.execute({ path: join(badPnpmDir, 'pnpm-lock.yaml') }),
+  /无法识别 pnpm lockfileVersion/,
+)
+await rm(badPnpmDir, { recursive: true, force: true })
+console.log(
+  '[26] pnpm-lock.yaml v9/v6 解析通过：6/2 依赖、peer 剥离、snapshots 不重复、本地/URL 分类、引入方反查',
+)
+
+// [27] yarn.lock v1 与 berry：不伪造直接/传递、workspace 本地包、git 跳过、resolutions 片段
+const yarnV1 = await scanTool.execute({ path: newFixture('yarn-v1/yarn.lock') })
+assertMatchesScanSchema(yarnV1)
+assert.equal(yarnV1.kind, 'yarn-lock')
+assert.equal(yarnV1.scanned, 3)
+assert.equal(yarnV1.meta.lockLabel, 'yarn.lock v1')
+assert.equal(yarnV1.meta.direct, null, 'yarn.lock 无法区分直接/传递，不得伪造直接依赖数量')
+assert.equal(yarnV1.meta.transitive, 3)
+assert.equal(yarnV1.meta.local, 1)
+assert.ok(yarnV1.meta.localDeps.some((item) => item.startsWith('my-local')))
+assert.equal(yarnV1.skipped.length, 1)
+assert.ok(yarnV1.skipped[0].startsWith('git-pkg') && yarnV1.skipped[0].includes('非 registry'))
+assert.ok(yarnV1.vulnerable.some((item) => item.package === 'lodash' && item.version === '4.17.20'))
+assert.ok(yarnV1.vulnerable.some((item) => item.package === 'zod' && item.version === '3.25.76'))
+assert.ok(
+  !yarnV1.vulnerable.some((item) => item.package === 'left-pad') && !yarnV1.failed.some((item) => item.startsWith('left-pad@')),
+  '干净版本应被扫描且不命中',
+)
+assert.ok(yarnV1.text.includes('yarn.lock v1') && yarnV1.text.includes('含传递依赖'))
+const yarnLodash = yarnV1.vulnerable.find((item) => item.package === 'lodash')
+assert.ok(yarnLodash.parents.includes('zod'), '应从 dependencies 块反查 lodash 的引入方')
+assert.ok(yarnLodash.commands.some((cmd) => cmd.startsWith('yarn up lodash@')), '应给出 yarn up 命令')
+assert.ok(yarnLodash.overrideTemplate.includes('"resolutions"'), '应给出 resolutions 片段')
+
+const yarnBerry = await scanTool.execute({ path: newFixture('yarn-berry/yarn.lock') })
+assertMatchesScanSchema(yarnBerry)
+assert.equal(yarnBerry.kind, 'yarn-lock')
+assert.equal(yarnBerry.scanned, 3)
+assert.equal(yarnBerry.meta.lockLabel, 'yarn.lock berry')
+assert.equal(yarnBerry.meta.direct, null)
+assert.equal(yarnBerry.meta.transitive, 3)
+assert.equal(yarnBerry.meta.local, 1)
+assert.ok(yarnBerry.meta.localDeps.some((item) => item.startsWith('workspace-app')))
+assert.equal(yarnBerry.skipped.length, 0)
+assert.ok(yarnBerry.vulnerable.some((item) => item.package === 'lodash'))
+assert.ok(yarnBerry.vulnerable.some((item) => item.package === 'zod'))
+assert.ok(
+  !yarnBerry.vulnerable.some((item) => item.package === '@scope/clean') &&
+    !yarnBerry.failed.some((item) => item.startsWith('@scope/clean@')),
+  '干净版本应被扫描且不命中',
+)
+assert.ok(yarnBerry.text.includes('yarn.lock berry'))
+const berryLodash = yarnBerry.vulnerable.find((item) => item.package === 'lodash')
+assert.ok(berryLodash.parents.includes('zod'), 'berry 依赖块也应反查引入方')
+assert.ok(berryLodash.commands.some((cmd) => cmd.startsWith('yarn up lodash@')))
+console.log('[27] yarn.lock v1 与 berry 解析通过：direct 不伪造（null）、workspace 本地包、git 跳过、resolutions 片段')
+
+// [28] Cargo.lock 与 go.mod：同名多版本、// indirect 直接/传递、replace 忽略、只读命令
+const cargoScan = await scanTool.execute({ path: newFixture('cargo/Cargo.lock') })
+assertMatchesScanSchema(cargoScan)
+assert.equal(cargoScan.kind, 'cargo-lock')
+assert.equal(cargoScan.scanned, 3)
+assert.equal(cargoScan.meta.lockLabel, 'Cargo.lock')
+assert.equal(cargoScan.meta.direct, null)
+assert.equal(cargoScan.meta.local, 1)
+assert.ok(cargoScan.meta.localDeps.some((item) => item.startsWith('local-crate')))
+assert.equal(cargoScan.skipped.length, 1)
+assert.ok(cargoScan.skipped[0].startsWith('git-crate') && cargoScan.skipped[0].includes('非 registry'))
+assert.ok(cargoScan.vulnerable.some((item) => item.package === 'time' && item.version === '0.1.44'), '同名多版本都应保留')
+assert.ok(cargoScan.vulnerable.some((item) => item.package === 'time' && item.version === '0.3.36'))
+assert.ok(
+  cargoScan.vulnerable
+    .find((item) => item.package === 'time' && item.version === '0.1.44')
+    .vulns.some((vuln) => vuln.id === 'GHSA-wcg3-cvx6-7396'),
+)
+assert.ok(
+  !cargoScan.vulnerable.some((item) => item.package === 'cfg-if') &&
+    !cargoScan.failed.some((item) => item.startsWith('cfg-if@')),
+  '干净版本应被扫描且不命中',
+)
+const cargoTime = cargoScan.vulnerable.find((item) => item.package === 'time')
+assert.ok(cargoTime.commands.some((cmd) => cmd.startsWith('cargo update -p time')), '应给出 cargo update 命令')
+assert.equal(cargoTime.overrideTemplate, '', 'Cargo 不生成覆盖片段')
+assert.equal(cargoTime.parents.length, 0, '无父信息时返回空数组')
+
+const goScan = await scanTool.execute({ path: newFixture('go/go.mod') })
+assertMatchesScanSchema(goScan)
+assert.equal(goScan.kind, 'go-mod')
+assert.equal(goScan.scanned, 3)
+assert.equal(goScan.meta.lockLabel, 'go.mod')
+assert.equal(goScan.meta.direct, 1, '仅 gin 为直接依赖，uuid 与 testify 为 // indirect')
+assert.equal(goScan.meta.transitive, 2)
+const gin = goScan.vulnerable.find((item) => item.package === 'github.com/gin-gonic/gin')
+assert.ok(gin && gin.version === 'v1.9.0', 'Go 版本保留 v 前缀')
+assert.ok(gin.vulns.some((vuln) => vuln.id === 'GHSA-2c4m-59x9-fr2g'))
+assert.equal(gin.parents.length, 0)
+assert.ok(gin.commands.some((cmd) => cmd.startsWith('go get github.com/gin-gonic/gin@v')), '应给出 go get 命令')
+assert.ok(!goScan.vulnerable.some((item) => item.package.includes('gin-fork')), 'replace 段应被忽略')
+assert.ok(
+  !goScan.vulnerable.some((item) => item.package === 'github.com/google/uuid' || item.package === 'github.com/stretchr/testify'),
+  '干净版本应被扫描且不命中',
+)
+assert.equal(goScan.failed.length, 0)
+console.log('[28] Cargo.lock 与 go.mod 解析通过：同名多版本、// indirect 直接/传递、replace 忽略、只读命令')
+
+// [29] lockfile 只读增强（报告段落）与 vuln_fix 对所有 lockfile 一律拒绝且不改盘
+const pnpmMd = buildMarkdown({ ...pnpmV9, clean: [] })
+assert.ok(pnpmMd.includes('pnpm-lock v9'), '报告应标注 pnpm-lock v9')
+assert.ok(pnpmMd.includes('引入方（反查自 lockfile）'), '报告应列出命中项引入方')
+assert.ok(pnpmMd.includes('建议命令：') && pnpmMd.includes('pnpm update zod@'), '报告应列出建议命令')
+assert.ok(pnpmMd.includes('依赖覆盖片段'), '报告应列出依赖覆盖片段')
+assert.ok(pnpmMd.includes('## 本地 / 工作区包（未查询 OSV）'), '报告应列出本地包')
+assert.ok(!pnpmMd.includes('若存在 package-lock.json / pnpm-lock.yaml / yarn.lock，请优先扫描 lockfile'), 'lockfile 报告不应再出现「请优先扫描 lockfile」的旧文案')
+const npmLockMd = buildMarkdown({ ...lockScan, clean: [] })
+assert.ok(npmLockMd.includes('lockfile v3'))
+assert.ok(npmLockMd.includes('引入方（反查自 lockfile）'), 'npm lockfile 命中项也应给出引入方')
+assert.ok(!npmLockMd.includes('请优先扫描 lockfile'))
+const qsItem = lockScan.vulnerable.find((item) => item.package === 'qs')
+assert.ok(qsItem.parents.includes('express'), 'qs 的引入方应包含 express')
+assert.ok(
+  qsItem.commands.includes('npm audit fix') && qsItem.commands.some((cmd) => cmd.startsWith('npm install qs@')),
+  'npm lockfile 命中项应给出 npm 升级与 audit 命令',
+)
+assert.ok(qsItem.overrideTemplate.includes('"overrides"'))
+const lockFixTargets = [
+  [fixture('package-lock.json'), /npm install|npm audit fix/],
+  [newFixture('pnpm-v9/pnpm-lock.yaml'), /pnpm update/],
+  [newFixture('yarn-v1/yarn.lock'), /yarn up/],
+  [newFixture('cargo/Cargo.lock'), /cargo update/],
+  [newFixture('go/go.mod'), /go get/],
+]
+for (const [target, hint] of lockFixTargets) {
+  const before = await stat(target)
+  let message = ''
+  try {
+    await fixTool.execute({ path: target, apply: true })
+  } catch (error) {
+    message = error?.message ?? String(error)
+  }
+  assert.match(message, /不能直接修改 lockfile/, `vuln_fix 应拒绝对 ${basenameOf(target)} 的改写`)
+  assert.match(message, hint, `拒绝文案应给出 ${basenameOf(target)} 对应的包管理器命令`)
+  const after = await stat(target)
+  assert.equal(after.mtimeMs, before.mtimeMs, `拒绝修复时不得改动 ${basenameOf(target)}`)
+}
+console.log('[29] lockfile 只读增强与 vuln_fix 边界通过：引入方/命令/覆盖片段，5 种 lockfile 一律拒绝且 mtime 不变')
+
+// [30] 截断优先保留直接依赖；Go / crates.io 去重大小写敏感、npm 不敏感
+const fakeDeps = []
+for (let i = 0; i < 12; i += 1) {
+  fakeDeps.push({ ecosystem: 'npm', package: `z-pkg-${String(i).padStart(2, '0')}`, version: '1.0.0', direct: false })
+}
+fakeDeps.push({ ecosystem: 'npm', package: 'z-direct', version: '1.0.0', direct: true })
+fakeDeps.push({ ecosystem: 'npm', package: 'a-direct', version: '1.0.0', direct: true })
+const kept = truncateDeps(fakeDeps, 3)
+assert.equal(kept.length, 3)
+assert.deepEqual(kept.slice(0, 2).map((dep) => dep.package).sort(), ['a-direct', 'z-direct'], '直接依赖必须优先保留')
+assert.equal(kept[2].package, 'z-pkg-00', '剩余名额按包名排序')
+const caseDir = join(tmpdir(), `vuln-case-selftest-${Date.now()}`)
+await mkdir(caseDir, { recursive: true })
+await writeFile(
+  join(caseDir, 'go.mod'),
+  'module example.com/case\n\ngo 1.21\n\nrequire (\n\tgithub.com/Example/Mod v1.0.0\n\tgithub.com/example/mod v1.0.0 // indirect\n)\n',
+  'utf8',
+)
+const caseGo = await runScan(join(caseDir, 'go.mod'))
+assert.equal(caseGo.scanned, 2, 'Go 模块路径大小写不同应保留为两条')
+assert.equal(caseGo.meta.direct, 1)
+await writeFile(
+  join(caseDir, 'package.json'),
+  JSON.stringify({ name: 'case', version: '1.0.0', dependencies: { 'Left-Pad': '1.3.0', 'left-pad': '1.3.0' } }),
+  'utf8',
+)
+const caseNpm = await runScan(join(caseDir, 'package.json'))
+assert.equal(caseNpm.scanned, 1, 'npm 包名去重不区分大小写')
+await rm(caseDir, { recursive: true, force: true })
+console.log('[30] 扫描上限排序与大小写去重通过：直接依赖优先保留，Go 保留大小写、npm 不区分')
 
 await new Promise((resolvePromise) => assetServer.close(resolvePromise))
 await new Promise((resolvePromise) => assetServer2.close(resolvePromise))

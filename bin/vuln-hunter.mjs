@@ -155,12 +155,21 @@ function resolveManifestTarget(target) {
     throw new UsageError(`清单文件不存在：${abs}`)
   }
   if (!isDir) return abs
-  for (const name of ['package-lock.json', 'npm-shrinkwrap.json', 'package.json', 'requirements.txt']) {
+  for (const name of [
+    'package-lock.json',
+    'pnpm-lock.yaml',
+    'yarn.lock',
+    'npm-shrinkwrap.json',
+    'package.json',
+    'Cargo.lock',
+    'go.mod',
+    'requirements.txt',
+  ]) {
     const candidate = join(abs, name)
     if (existsSync(candidate) && statSync(candidate).isFile()) return candidate
   }
   throw new UsageError(
-    `目录中没有找到受支持的依赖清单（package-lock.json / npm-shrinkwrap.json / package.json / requirements.txt）：${abs}`,
+    `目录中没有找到受支持的依赖清单（package-lock.json / pnpm-lock.yaml / yarn.lock / npm-shrinkwrap.json / package.json / Cargo.lock / go.mod / requirements.txt）：${abs}`,
   )
 }
 
@@ -471,6 +480,7 @@ async function cmdScan(rest, { reportMode }) {
       version: VERSION,
       manifest: manifestAbs,
       kind: scan.kind,
+      meta: scan.meta,
       scanned: scan.scanned,
       skipped: scan.skipped,
       failed: scan.failed,
@@ -725,14 +735,14 @@ function showHelp(command) {
     '用法：node bin/vuln-hunter.mjs <命令> [参数] [选项]',
     '',
     '命令：',
-    '  scan <清单>              扫描 package.json / package-lock.json / requirements.txt，输出 text（默认）、json、md 或 sarif',
+    '  scan <清单>              扫描 package.json / lockfile（npm、pnpm、yarn、Cargo、go.mod）/ requirements.txt，输出 text（默认）、json、md 或 sarif',
     '  report <清单>            生成 Markdown 漏洞报告（默认写到清单同目录 vuln-report-时间戳.md；--output 指定路径）',
     '  lookup <生态> <包> <版本> 查询单个组件已知漏洞（如 lookup npm lodash 4.17.20）',
     '  fix <清单>               漏洞修复：默认 dry-run；--apply 执行清单改写；--install 同时 npm install（仅 npm）',
     '  inventory <授权清单>     导出授权资产台账（csv 默认 / json / md），不发起任何网络请求',
     '  scope <授权清单>         检查授权范围：目标分类（内网/公网/未授权缺口）与计划连接数，不发起任何网络请求',
     '  dashboard <授权清单>     根据本地历史快照生成单文件离线趋势看板（HTML），不发起任何网络请求',
-    '  selftest                 运行插件自检（25 项）',
+    '  selftest                 运行插件自检（30 项）',
     '  version | --version      显示版本号',
     '  help [命令] | --help     显示帮助',
     '',
@@ -751,6 +761,7 @@ function showHelp(command) {
     '',
     '示例：',
     '  node bin/vuln-hunter.mjs scan package-lock.json --fail-on high',
+    '  node bin/vuln-hunter.mjs scan pnpm-lock.yaml --format json',
     '  node bin/vuln-hunter.mjs scan . --format sarif --output vuln-hunter.sarif --fail-on kev',
     '  node bin/vuln-hunter.mjs report package.json --output vuln-report.md',
     '  node bin/vuln-hunter.mjs fix package.json                 # dry-run 修复方案',
@@ -773,7 +784,7 @@ function showHelp(command) {
     inventory: 'inventory：只读取授权清单和本地历史快照，导出资产台账（csv/json/md），不发起任何网络请求。',
     scope: 'scope：只读取授权清单，列出可扫描目标与分类（内网/公网已授权/域名）、公网未授权范围缺口及计划连接数，不发起任何网络请求。',
     dashboard: 'dashboard：只读取授权清单与本地历史快照，生成单文件离线趋势看板 HTML（开放端口/风险等级趋势、快照时间线、端口生命周期），不发起任何网络请求。',
-    selftest: 'selftest：运行 25 项自检（需要联网访问 OSV / EPSS / KEV / endoflife.date）。',
+    selftest: 'selftest：运行 30 项自检（需要联网访问 OSV / EPSS / KEV / endoflife.date）。',
   }[command]
   console.log(detail ? `${detail}\n\n运行 node bin/vuln-hunter.mjs --help 查看全部命令与选项。` : usage)
 }

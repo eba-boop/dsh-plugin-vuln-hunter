@@ -1,0 +1,25 @@
+lockfileVersion: '6.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      left-pad: 1.3.0(is-number@7.0.0)
+
+packages:
+
+  /is-number@7.0.0:
+    resolution: {integrity: sha512-isnumber}
+    version: 7.0.0
+    dev: false
+
+  /left-pad@1.3.0(is-number@7.0.0):
+    resolution: {integrity: sha512-leftpad}
+    version: 1.3.0
+    dependencies:
+      is-number: 7.0.0
+    dev: false
