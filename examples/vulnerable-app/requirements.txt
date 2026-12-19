@@ -1,0 +1,4 @@
+# 演示用的 Python 依赖清单
+requests==2.19.0
+flask==2.0.0
+Django>=3.0,<4.0

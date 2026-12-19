@@ -1,0 +1,144 @@
+# dsh-plugin-vuln-hunter
+
+DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS 与 CISA KEV 排出风险优先级；支持单个查询、依赖清单与 lockfile（含传递依赖）批量扫描、生成 Markdown 报告、在用户确认后安全地升级修复，以及在书面授权范围内做非侵入式授权资产盘点（历史快照对比、16 类中间件服务指纹 OSV 核对、配置与暴露面风险识别（TLS 协议/弱套件、证书到期、安全响应头、Redis/MongoDB/Docker API 等暴露）、endoflife.date 生命周期（EOL）核对、Markdown 报告 / HTML 巡检卡片、资产清单导出、命令行定时巡检）。
+
+仓库地址：<https://github.com/eba-boop/dsh-plugin-vuln-hunter>
+
+## 安装（新电脑从 GitHub 下载即用）
+
+零 npm 依赖，只需要 Node.js 18+（DeepSeek Harness 自带 Node 24 即可），不需要 `npm install`。
+
+1. 下载代码（二选一）：
+   - `git clone https://github.com/eba-boop/dsh-plugin-vuln-hunter.git`
+   - 或在仓库页面 **Code → Download ZIP** 后解压到任意目录（目录路径建议不含空格和中文）
+2. 打开 DeepSeek Harness → 侧栏「插件」→「添加插件」→ 填入插件目录的**绝对路径**（含 `package.json` 和 `index.js` 的那一层）→ 保存并启用。
+3. 可选自检（应输出 20 项全部通过，需要联网访问 OSV / EPSS / endoflife.date）：
+   ```bash
+   node scripts/selftest.mjs
+   ```
+4. 在对话里让模型调用 `vuln_lookup` / `vuln_scan_manifest` / `asset_scan` 等工具即可。
+
+### 更新到新版本
+
+- `git clone` 方式：进入插件目录执行 `git pull`，然后在 dsh「插件」页把本插件**停用再启用**（或重启 dsh）。
+- 覆盖 ZIP 方式：把新版本文件覆盖到原目录（不要删 `node_modules` 之类项目文件，本插件本身不产生运行数据；授权清单和历史快照 `.vuln-hunter-history/` 请自行保留），再停用启用。
+- 查看当前版本：`package.json` 的 `version` 字段，或仓库的 Releases / Tags 页面。
+- 更新前可先跑 `node scripts/selftest.mjs` 确认本机环境与新版本兼容。
+
+## 提供的工具
+
+- `vuln_lookup(ecosystem, package, version)`：查询某个开源组件指定版本的公开已知漏洞（CVE/GHSA、严重度、修复版本、EPSS、是否在 KEV）。
+- `vuln_scan_manifest(path)`：读取本地依赖清单文件，批量查询其中每个依赖的已知漏洞，按风险优先级排序汇总。支持：
+  - `package.json`（dependencies / devDependencies / optionalDependencies）
+  - `package-lock.json` / `npm-shrinkwrap.json`（v2/v3 与 v1 格式）：按实际安装版本解析，覆盖**直接依赖与传递依赖**，并统计直接/传递数量（v1 格式因缺少根依赖清单只给总数）
+  - `requirements*.txt`（仅解析 `name==version` 形式）
+  - 多个依赖时使用 OSV 批量接口（每批 100 个）查询，再按漏洞编号拉取详情；批量失败会自动降级为逐个查询。lockfile 单次最多扫描 600 个依赖，普通清单 80 个
+  - 暂不支持 `yarn.lock`、`pnpm-lock.yaml`
+- `vuln_report(path, output?)`：扫描依赖清单并生成 Markdown 漏洞报告（修复顺序总览表、逐条漏洞明细、未命中依赖、跳过项、说明与边界）。默认写到清单所在目录 `vuln-report-YYYYMMDD-HHmmss.md`，也可用 `output` 指定 `.md` 路径。
+- `vuln_fix(path, apply?, install?)`：为可修复的依赖计算“能清掉全部漏洞的最低目标版本”（会先在候选版本上复查 OSV，必要时继续抬升），并生成修复方案。
+  - 默认 `apply=false`（**dry-run**）：只返回计划、每个依赖的等效命令、是否跨大版本，不修改任何文件。
+  - `apply=true`（需用户明确确认）：先把清单备份为 `<清单>.bak-<时间戳>`，再改写 `package.json` 或 `requirements*.txt` 的版本声明；随后自动复扫并对比漏洞数。
+  - `install=true`（仅 npm 且需 `apply=true`）：在清单目录执行 `npm install --no-audit --no-fund`，自动生成/更新 lockfile。
+  - 不支持直接修改 lockfile；`install=true` 单独使用会被拒绝。
+- `asset_scan(path, confirm?, output?, history?)`：**授权资产扫描**（非侵入式盘点）。读取授权范围清单 JSON，只扫描清单里登记的目标与端口，做 TCP 连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头与服务横幅识别，自动给出**配置与暴露面风险**、**服务指纹 OSV 漏洞核对**与 **endoflife.date 生命周期（EOL）核对**，可选输出 Markdown 报告或**单文件 HTML 巡检卡片**（`output` 以 `.md` 结尾写 Markdown，以 `.html` 结尾写可离线打开的卡片，支持深色模式与打印，无任何外部资源；卡片同样展示风险与 EOL 段落）：
+  - 省略 `confirm`：**dry-run 预检**，校验授权与范围并返回计划，不发起任何网络请求。
+  - `confirm` 必须与清单中的 `authorizationRef` 完全一致才会真正发包；不一致直接拒绝，且不发包。
+  - 清单必填 `scope`、`authorizedBy`、`authorizationRef`、`validFrom`、`validUntil`、`assets`；`allowPublicTargets` 默认 `false`，公网目标必须在清单里显式设为 `true`。
+  - 支持单个 IP、IPv4 CIDR（单次最多展开 64 个地址，自动剔除网络号/广播地址）、域名（执行时解析，最多取 4 个地址，HTTPS 带 SNI）。
+  - 硬上限：64 个目标、每目标最多 24 个端口、总计最多 1200 次连接；并发 8；TCP 连接超时 1.5s；HTTP/TLS 读超时 1.2s。
+  - 直接拒绝：云元数据/链路本地地址（`169.254.0.0/16`、`fe80::`）、组播与保留地址、`0.0.0.0`、超出上限的网段；域名解析到越界地址时在发包前中止；授权过期或未生效直接拒绝。
+  - 只做连通性与指纹识别：不做漏洞验证或利用、不发送攻击载荷、不尝试登录或绕过认证、不做目录爆破或压力测试。
+  - 端口探测顺序：TCP 连接 → 443/8443/9443 先做 TLS 握手并读证书、协商协议版本与加密套件 → 发一次 `HEAD /` 取状态码、`Server`/`X-Powered-By` 等响应头并检查安全响应头 → 非 HTTP 服务记录首行横幅（如 SSH banner）。
+  - **巡检历史与对比**（`history` 默认 `true`）：每次实际扫描后把结果写入授权清单同目录的 `.vuln-hunter-history/<清单名>-<哈希>.json`（最多保留最近 30 次），并与上一次快照对比：新增开放端口 `diff.added`、已关闭端口 `diff.removed`、指纹或状态变化 `diff.changed`（协议、HTTP 状态、Server、证书主题/签发者/到期、横幅）。首次扫描 `diff.baseline=true`；`history=false` 时不读写快照也不对比。历史文件读写失败不影响扫描本身，只在 `warnings` 中提示。
+  - **服务指纹 OSV 核对**：把识别到的产品与版本映射到 OSV 生态包后查询已知漏洞，并复用 EPSS/KEV 富化。当前映射表覆盖 16 类产品：`Jetty(x.y.z)` → Maven `org.eclipse.jetty:jetty-server`、`Undertow/x.y.z` → Maven `io.undertow:undertow-core`、`gunicorn/x.y.z` → PyPI `gunicorn`、`Werkzeug/x.y.z` → PyPI `werkzeug`、`TwistedWeb/x.y.z` → PyPI `Twisted`、`CherryPy/x.y.z` → PyPI `CherryPy`、`waitress/x.y.z` → PyPI `waitress`、`TornadoServer/x.y.z` → PyPI `tornado`、`aiohttp/x.y.z` → PyPI `aiohttp`、`uvicorn/x.y.z` → PyPI `uvicorn`、`daphne/x.y.z` → PyPI `daphne`、`mod_wsgi/x.y.z` → PyPI `mod_wsgi`、`meinheld/x.y.z` → PyPI `meinheld`、`WEBrick/x.y.z` → RubyGems `webrick`、`Phusion Passenger(R) x.y.z` → RubyGems `passenger`、`Cowboy/x.y.z` → Hex `cowboy`。其他常见产品（nginx、Apache、IIS、PHP、OpenSSH、OpenResty）以及响应头不含版本的产品（Apache-Coyote/Tomcat、Kestrel、Express、Caddy、Hypercorn、无版本的 uvicorn/Puma）在 `fingerprintUnmapped` 中明确标注“OSV 未覆盖或响应头不含可映射版本，未查询”。结果字段 `fingerprintChecks` 包含产品、版本、匹配包、漏洞列表与 EPSS/KEV；单次最多核对 20 个指纹。指纹来自响应头/横幅，可能被改写或与底层组件不一致，命中结果需人工确认。
+  - **配置与暴露面风险识别**（`risks` 数组，字段 `name/address/port/category/level/title/detail`，`level` 为 `high/medium/low/info`，按级别从高到低排序）：
+    - TLS 配置：本次握手协商为 TLS 1.0/1.1 判为高风险；协商到 RC4/3DES/DES/EXPORT/NULL/MD5/匿名类弱套件判为中风险（只反映实际协商结果，不主动降级探测旧协议）。
+    - 证书：已过期高风险；30 天内到期中风险；主题与签发者相同的自签名证书为低风险提示。
+    - 安全响应头：检查 `Content-Security-Policy`、`Strict-Transport-Security`（仅 HTTPS）、`X-Frame-Options`（CSP 含 `frame-ancestors` 时不要求）、`X-Content-Type-Options`、`Referrer-Policy`、`Permissions-Policy`；缺失 CSP/HSTS 判中风险，其余缺失判低风险，同一端口汇总为一条。
+    - 疑似高危服务暴露：仅凭响应头/横幅识别，不发认证或业务命令——Redis（`-ERR/-NOAUTH/-DENIED` 等错误横幅）、MongoDB（原生端口 HTTP 提示横幅）、Docker Remote API（`Server: Docker/...` 或 `Api-Version` 响应头；明文为高风险，TLS 为中风险）、Elasticsearch（`X-Elastic-Product` 响应头）、Memcached（11211 端口 `ERROR` 响应），命中为高风险并给出加固建议。
+    - 敏感端口开放：2375/2376、6379、27017/27018、9200/9300、11211、2181、2379、5984、5601、10250、15672、3306、5432、1433、1521、3389、5900 等，若未能确认服务仅作 `info` 级人工核实提示。
+  - **生命周期（EOL）核对**（`eolChecks` / `eolUnsupported`）：通过公开接口 endoflife.date 判断产品版本是否已停止维护，覆盖 nginx、Apache HTTP Server、PHP、OpenSSL、Docker Engine、Apache Tomcat（同一端口响应头/横幅中出现的多个产品会分别核对，如 `Apache + OpenSSL + PHP`）。版本按最长数字前缀匹配周期（`1.18.0→1.18`、`1.1.1k→1.1.1`、`24.0.7→24.0`）；状态 `eol`（已停止维护）/`eol-soon`（90 天内停止维护）/`supported`/`unknown`（未匹配周期）/`error`（接口失败）；`outdated=true` 表示低于该周期最新补丁版本；EOL 与即将 EOL 会汇总进 `risks`。OpenSSH、OpenResty、Microsoft IIS 未被 endoflife.date 收录，在 `eolUnsupported` 中明确提示未判断（请以发行版/厂商支持周期为准）。单次最多核对 30 个产品指纹；周期数据在系统临时目录缓存 24 小时，接口失败时短时使用过期缓存并在结果中标记错误，不阻断扫描。
+- `asset_inventory(path, output?, format?)`：从授权范围清单与巡检历史快照**导出资产清单**（`csv` 默认 / `json` / `md`），包含资产名称、目标、地址、端口、协议、HTTP 状态、服务指纹、TLS 证书主题与到期、状态、首次发现、最近发现时间。只读取本地文件并写一个导出文件，**不发起任何网络请求**。尚无巡检快照时导出登记资产并标记“未扫描”；授权过期仍可导出历史结果，但会给出提醒。CSV 带 UTF-8 BOM，并对以 `= + - @` 开头的单元格做防公式注入处理。
+
+版本说明：`^`、`~`、`=` 前缀会取下界精确版本查询；`>=`、`<`、`*`、`latest`、`workspace:` 等范围写法无法确定精确版本，会在结果里列为“跳过”。
+
+## 推荐的修复流程
+
+1. 调用 `vuln_fix({ path })`（dry-run），查看计划与命令，特别是标记“跨大版本需回归测试”的依赖。
+2. 用户确认后调用 `vuln_fix({ path, apply: true })`；npm 项目可加 `install: true` 同时安装并更新 lockfile。
+3. 查看返回的 `afterVulnerable / afterVulnCount / remaining`：为零即清零；残留项会列出，需人工处理。
+4. 若安装了依赖（存在 `package-lock.json`），再对 lockfile 扫一遍：清单只能看到直接依赖，传递依赖的漏洞（如 express 带进来的 `qs`、mocha 带进来的 `serialize-javascript`）只有 lockfile 才能看到。
+5. 建议操作前先 `git commit`，安装后跑一遍项目测试。
+
+> `vuln_fix` 只改 `package.json` / `requirements*.txt`，不直接改 lockfile；lockfile 里的传递依赖漏洞请通过升级对应父依赖、或在该目录运行 `npm audit fix` 处理。
+
+## 授权范围清单示例
+
+演示文件见 `examples/authorized-scope.local-demo.json`（只扫描本机 `127.0.0.1` 的 80/443/8080 端口）：
+
+```json
+{
+  "scope": "本机回环地址巡检（插件演示）",
+  "authorizedBy": "资产所有者本人（本机演示）",
+  "authorizationRef": "DEMO-LOCAL-2026-001",
+  "validFrom": "2026-01-01",
+  "validUntil": "2027-12-31",
+  "allowPublicTargets": false,
+  "assets": [
+    { "target": "127.0.0.1", "name": "本机回环地址", "ports": [80, 443, 8080] }
+  ]
+}
+```
+
+推荐流程：先不带 `confirm` 调用看 dry-run 计划 → 人工确认范围、端口与有效期 → 再用 `confirm: "<authorizationRef>"` 执行；可加 `output` 写出 Markdown 报告或 `.html` 巡检卡片，`history` 默认 `true` 会写入历史快照并对比上次结果。`ports` 省略时默认 `[80, 443, 22, 8080, 8443]`。
+
+## 定时巡检与对比
+
+插件本身不常驻后台；定时巡检通过命令行脚本 `scripts/asset-watch.mjs` 执行（与 dsh 中的 `asset_scan` 共用同一套逻辑与历史快照）：
+
+```bash
+node scripts/asset-watch.mjs examples/authorized-scope.local-demo.json \
+  --confirm DEMO-LOCAL-2026-001 \
+  --output ../asset-watch-report.md \
+  --fail-on-new
+```
+
+- `--confirm` 必填，必须与清单中的 `authorizationRef` 完全一致才会发包；不带 `--confirm` 直接退出。
+- `--output` 写出报告：`.md` 为 Markdown，`.html` 为单文件 HTML 巡检卡片；`--no-history` 不写快照、不对比；`--fail-on-new` 发现新增开放端口时以退出码 2 结束（便于任务计划或监控捕获）；`--json` 输出结构化 JSON。
+- 退出码：`0` 正常（含无变化）、`1` 执行失败（如授权过期、参数错误）、`2` 有新增开放端口（仅 `--fail-on-new`）。
+
+Windows 计划任务示例（每个工作日 09:00 巡检一次，日志追加到 `asset-watch.log`）。请先手动运行上面的命令确认输出正常，再按需注册：
+
+```powershell
+schtasks /Create /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 09:00 /TN "VulnHunter-AssetWatch" /F /TR "cmd /c cd /d <插件目录的绝对路径> && node scripts\asset-watch.mjs <授权清单.json 的绝对路径> --confirm <授权编号> --output <报告路径>\asset-watch-report.md --fail-on-new >> <报告路径>\asset-watch.log 2>&1"
+```
+
+把 `<插件目录的绝对路径>`、`<授权清单.json 的绝对路径>`、`<授权编号>`、`<报告路径>` 替换成你自己的值（例如报告路径 `C:\security-reports`）。
+
+查看任务：`schtasks /Query /TN "VulnHunter-AssetWatch" /V /FO LIST`；删除任务：`schtasks /Delete /TN "VulnHunter-AssetWatch" /F`。授权到期后定时任务会失败（退出码 1），需更新授权清单有效期或删除任务。
+
+## 风险优先级怎么排
+
+数据来源（均为公开、免费、无需 key）：
+
+- **OSV**：漏洞本身（编号、严重度、修复版本）。
+- **EPSS**（FIRST）：该 CVE 未来 30 天内被实际利用的概率，0~1，每天更新。
+- **CISA KEV**：已被真实攻击利用的漏洞目录；首次使用会下载并缓存到系统临时目录，24 小时内复用。
+
+排序规则：**在 KEV 中 > 严重度 > EPSS > 编号**。每个漏洞附加字段：`cves`、`epss`、`epssPercentile`、`inKev`。某项数据取不到时保持为空字符串 / `false`，不会让整个查询失败。
+
+## 安装与更新
+
+在 dsh 桌面端侧栏打开「插件」→「添加插件」，填入本目录的绝对路径，安装完成后点「立即启用」。
+
+修改本目录代码后，需要在插件页把本插件停用再启用，或重启 DeepSeek Harness 使其重新加载。
+
+## 自检
+
+```bash
+node scripts/selftest.mjs
+```
+
+## 边界
+
+只读取本地清单、只查询公开情报（OSV、EPSS、CISA KEV、endoflife.date）；除用户确认后的 `vuln_fix apply`（改写清单、可选 npm install）、`vuln_report` / `asset_scan`（写 .md / .html）、`asset_scan` 历史快照（写 `.vuln-hunter-history/*.json`）与 `asset_inventory`（写导出文件）外不改动任何文件。`asset_scan` 仅对授权范围清单内的目标做非侵入式连通性、响应头与指纹识别，且需要 `confirm` 与授权编号一致才会发包；不扫描范围外目标，不验证或利用漏洞，不发送攻击载荷，不发送认证或业务命令。未命中漏洞不代表绝对安全，开放端口也不代表存在漏洞，服务指纹版本可能被改写或与底层组件不一致；配置与暴露面风险基于协商到的 TLS 参数、证书、响应头与横幅自动判断，属于启发式提示，可能受反向代理或认证网关影响；TLS 旧协议检测只反映本次握手协商结果（若服务器仅支持被 OpenSSL 默认策略拒绝的旧协议可能无法完成握手，需人工用 `openssl s_client` 核实）；EOL 数据仅覆盖 endoflife.date 收录的产品，发行版回移补丁与厂商扩展支持需以实际支持策略为准。

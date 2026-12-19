@@ -1,0 +1,16 @@
+{
+  "scope": "本机回环地址巡检（插件演示）",
+  "authorizedBy": "资产所有者本人（本机演示）",
+  "authorizationRef": "DEMO-LOCAL-2026-001",
+  "validFrom": "2026-01-01",
+  "validUntil": "2027-12-31",
+  "allowPublicTargets": false,
+  "assets": [
+    {
+      "target": "127.0.0.1",
+      "name": "本机回环地址",
+      "ports": [80, 443, 8080],
+      "notes": "仅用于验证插件：只扫描本机回环地址，不会启动或探测任何外部目标"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+# 依赖与安装产物
+node_modules/
+npm-debug.log*
+
+# 巡检历史快照（运行时生成）
+.vuln-hunter-history/
+
+# 修复备份与日志
+*.bak-*
+*.log
+
+# 生成的报告（默认写到清单同目录）
+vuln-report-*.md
+
+# 系统与编辑器文件
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

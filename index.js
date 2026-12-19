@@ -1,0 +1,4029 @@
+/**
+ * dsh-plugin-vuln-hunter
+ * DeepSeek Harness 插件：按「开源组件 + 版本」查询 OSV 公开漏洞库，并结合 EPSS / CISA KEV 排出风险优先级。
+ *
+ * 设计要点：
+ * - 不依赖任何 @deepseek-ai/* 运行时包，也不需要构建步骤，直接以 ESM 加载。
+ * - 只调用公开数据源：OSV（https://api.osv.dev）、EPSS（https://api.first.org）、CISA KEV。
+ * - 只做漏洞情报查询，不扫描任何目标、不验证利用。
+ */
+
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { lookup } from 'node:dns/promises'
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
+import net from 'node:net'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import tls from 'node:tls'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
+
+export const name = 'vuln-hunter'
+
+/** 等待 dsh 的 tools 服务就绪后再注册工具。 */
+export const inject = ['tools']
+
+const OSV_QUERY_URL = 'https://api.osv.dev/v1/query'
+const OSV_BATCH_URL = 'https://api.osv.dev/v1/querybatch'
+const OSV_VULN_URL = 'https://api.osv.dev/v1/vulns'
+const OSV_BATCH_SIZE = 100
+const DETAIL_CONCURRENCY = 6
+const EPSS_URL = 'https://api.first.org/data/v1/epss'
+const KEV_URL = 'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json'
+const TIMEOUT_MS = 20000
+const BATCH_TIMEOUT_MS = 30000
+const KEV_TIMEOUT_MS = 30000
+const KEV_TTL_MS = 24 * 60 * 60 * 1000
+const EPSS_BATCH = 50
+const SEVERITY_RANK = { CRITICAL: 4, HIGH: 3, MODERATE: 2, LOW: 1, UNKNOWN: 0 }
+const MAX_DEPS = 80
+const MAX_LOCK_DEPS = 600
+const QUERY_CONCURRENCY = 4
+const CVE_RE = /^CVE-\d{4}-\d+$/
+
+const VULN_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string' },
+    summary: { type: 'string' },
+    aliases: { type: 'array', items: { type: 'string' } },
+    cves: { type: 'array', items: { type: 'string' } },
+    severity: { type: 'string' },
+    score: { type: 'string' },
+    epss: { type: 'string' },
+    epssPercentile: { type: 'string' },
+    inKev: { type: 'boolean' },
+    fixed: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['id', 'summary', 'aliases', 'cves', 'severity', 'score', 'epss', 'epssPercentile', 'inKev', 'fixed'],
+}
+
+function normalizeSeverity(vuln) {
+  const raw = String(vuln?.database_specific?.severity ?? '').trim().toUpperCase()
+  if (raw === 'MEDIUM') return 'MODERATE'
+  if (raw in SEVERITY_RANK) return raw
+  return 'UNKNOWN'
+}
+
+function normalizeScore(vuln) {
+  const list = Array.isArray(vuln?.severity) ? vuln.severity : []
+  const cvss = list.find((item) => typeof item?.score === 'string' && item.score.startsWith('CVSS')) ?? list[0]
+  return typeof cvss?.score === 'string' ? cvss.score : ''
+}
+
+function cleanText(value, max = 180) {
+  const oneLine = String(value ?? '').replace(/\s+/g, ' ').trim()
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine
+}
+
+function collectFixed(vuln, pkgName) {
+  const affected = Array.isArray(vuln?.affected) ? vuln.affected : []
+  const matched = affected.filter((item) => String(item?.package?.name ?? '').toLowerCase() === pkgName.toLowerCase())
+  const usable = matched.length > 0 ? matched : affected
+  const fixed = new Set()
+  for (const item of usable) {
+    for (const range of Array.isArray(item?.ranges) ? item.ranges : []) {
+      for (const event of Array.isArray(range?.events) ? range.events : []) {
+        const isCommitHash = /^[0-9a-f]{40}$/i.test(event?.fixed ?? '')
+        if (typeof event?.fixed === 'string' && event.fixed !== '0' && !isCommitHash && /^v?\d/.test(event.fixed)) {
+          fixed.add(event.fixed)
+        }
+      }
+    }
+  }
+  return [...fixed].sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+}
+
+function extractCves(vuln) {
+  const ids = [vuln?.id, ...(Array.isArray(vuln?.aliases) ? vuln.aliases : [])]
+  const cves = new Set()
+  for (const id of ids) {
+    const text = String(id ?? '').trim().toUpperCase()
+    if (CVE_RE.test(text)) cves.add(text)
+  }
+  return [...cves]
+}
+
+function normalizeVuln(vuln, pkgName) {
+  return {
+    id: String(vuln?.id ?? 'UNKNOWN'),
+    summary: cleanText(vuln?.summary ?? vuln?.details ?? vuln?.id ?? '无摘要'),
+    aliases: Array.isArray(vuln?.aliases) ? vuln.aliases.map(String) : [],
+    cves: extractCves(vuln),
+    severity: normalizeSeverity(vuln),
+    score: normalizeScore(vuln),
+    epss: '',
+    epssPercentile: '',
+    inKev: false,
+    fixed: collectFixed(vuln, pkgName),
+  }
+}
+
+// ---------- EPSS / KEV 富化 ----------
+
+let kevCache = null
+let kevStale = null
+
+async function loadKevSet(outerSignal) {
+  const now = Date.now()
+  if (kevCache && now - kevCache.fetchedAt < KEV_TTL_MS) return kevCache.cves
+  const cachePath = join(tmpdir(), 'dsh-plugin-vuln-hunter-kev.json')
+  try {
+    const raw = await readFile(cachePath, 'utf8')
+    const parsed = JSON.parse(raw)
+    if (Array.isArray(parsed?.cves) && typeof parsed?.fetchedAt === 'number') {
+      const set = new Set(parsed.cves)
+      if (now - parsed.fetchedAt < KEV_TTL_MS) {
+        kevCache = { cves: set, fetchedAt: parsed.fetchedAt }
+        return set
+      }
+      kevStale = set
+    }
+  } catch {
+    // 无本地缓存，继续在线获取
+  }
+  try {
+    const timeout = AbortSignal.timeout(KEV_TIMEOUT_MS)
+    const signal = outerSignal ? AbortSignal.any([outerSignal, timeout]) : timeout
+    const response = await fetch(KEV_URL, { signal })
+    if (!response.ok) throw new Error(`KEV 返回 HTTP ${response.status}`)
+    const data = await response.json()
+    const cves = (Array.isArray(data?.vulnerabilities) ? data.vulnerabilities : [])
+      .map((item) => String(item?.cveID ?? '').trim().toUpperCase())
+      .filter((id) => CVE_RE.test(id))
+    if (cves.length === 0) throw new Error('KEV 数据为空')
+    const set = new Set(cves)
+    kevCache = { cves: set, fetchedAt: now }
+    writeFile(cachePath, JSON.stringify({ fetchedAt: now, cves }), 'utf8').catch(() => {})
+    return set
+  } catch {
+    // 网络不可用时退回过期缓存；完全没有缓存则返回 null（标记为未知，不误判为“不在 KEV”）
+    return kevStale
+  }
+}
+
+async function loadEpssMap(cves, outerSignal) {
+  const map = new Map()
+  const unique = [...new Set(cves)].filter((id) => CVE_RE.test(id))
+  for (let i = 0; i < unique.length; i += EPSS_BATCH) {
+    const chunk = unique.slice(i, i + EPSS_BATCH)
+    try {
+      const timeout = AbortSignal.timeout(TIMEOUT_MS)
+      const signal = outerSignal ? AbortSignal.any([outerSignal, timeout]) : timeout
+      const response = await fetch(`${EPSS_URL}?cve=${encodeURIComponent(chunk.join(','))}`, { signal })
+      if (!response.ok) continue
+      const data = await response.json()
+      for (const row of Array.isArray(data?.data) ? data.data : []) {
+        const cve = String(row?.cve ?? '').trim().toUpperCase()
+        const epss = Number.parseFloat(row?.epss)
+        const percentile = Number.parseFloat(row?.percentile)
+        if (!cve || !Number.isFinite(epss)) continue
+        map.set(cve, {
+          raw: epss,
+          epss: epss.toFixed(3),
+          percentile: Number.isFinite(percentile) ? percentile.toFixed(3) : '',
+        })
+      }
+    } catch {
+      // 单批失败不影响其余批次，缺失的条目保持空字符串
+    }
+  }
+  return map
+}
+
+async function enrichVulns(vulns, outerSignal) {
+  const cves = [...new Set(vulns.flatMap((vuln) => vuln.cves))]
+  if (cves.length === 0) return
+  const [kevSet, epssMap] = await Promise.all([loadKevSet(outerSignal), loadEpssMap(cves, outerSignal)])
+  for (const vuln of vulns) {
+    let best = null
+    for (const cve of vuln.cves) {
+      if (kevSet?.has(cve)) vuln.inKev = true
+      const row = epssMap.get(cve)
+      if (row && (!best || row.raw > best.raw)) best = row
+    }
+    if (best) {
+      vuln.epss = best.epss
+      vuln.epssPercentile = best.percentile
+    }
+  }
+}
+
+// ---------- 排序与文案 ----------
+
+function epssValue(vuln) {
+  const value = Number.parseFloat(vuln?.epss ?? '')
+  return Number.isFinite(value) ? value : -1
+}
+
+function compareVulns(a, b) {
+  return (
+    Number(b.inKev) - Number(a.inKev) ||
+    (SEVERITY_RANK[b.severity] ?? 0) - (SEVERITY_RANK[a.severity] ?? 0) ||
+    epssValue(b) - epssValue(a) ||
+    a.id.localeCompare(b.id)
+  )
+}
+
+function sortVulns(vulns) {
+  return [...vulns].sort(compareVulns)
+}
+
+function vulnTag(vuln) {
+  const parts = [vuln.severity]
+  if (vuln.inKev) parts.push('KEV 已利用')
+  if (vuln.epss) parts.push(`EPSS ${vuln.epss}`)
+  if (vuln.fixed.length > 0) parts.push(`修复版本 ${vuln.fixed.join('/')}`)
+  return parts.join('，')
+}
+
+function topEpss(vulns) {
+  return vulns.reduce((max, vuln) => Math.max(max, epssValue(vuln)), -1)
+}
+
+function summarize(target, vulns) {
+  const base = `${target.pkg}@${target.version}（${target.ecosystem}）`
+  if (vulns.length === 0) {
+    return `${base} 在 OSV 中未查到公开已知漏洞。注意：这只代表 OSV 暂无记录，不等于绝对安全。`
+  }
+  const counts = { CRITICAL: 0, HIGH: 0, MODERATE: 0, LOW: 0, UNKNOWN: 0 }
+  for (const vuln of vulns) counts[vuln.severity] = (counts[vuln.severity] ?? 0) + 1
+  const kevCount = vulns.filter((vuln) => vuln.inKev).length
+  const epssTop = topEpss(vulns)
+  const riskNote =
+    (kevCount > 0 ? `其中 ${kevCount} 条已在 CISA KEV（确认被真实利用），应优先处理。` : '') +
+    (epssTop >= 0 ? `最高 EPSS ${epssTop.toFixed(3)}（0~1，越高越可能被利用）。` : '')
+  const top = vulns
+    .slice(0, 5)
+    .map((vuln) => `${vuln.id}（${vulnTag(vuln)}）`)
+    .join('；')
+  const unknown = counts.UNKNOWN > 0 ? ` / 未知 ${counts.UNKNOWN}` : ''
+  return `${base} 命中 ${vulns.length} 条公开已知漏洞：CRITICAL ${counts.CRITICAL} / HIGH ${counts.HIGH} / MODERATE ${counts.MODERATE} / LOW ${counts.LOW}${unknown}。${riskNote}排序依据 KEV > 严重度 > EPSS，前 ${Math.min(5, vulns.length)} 条：${top}。`
+}
+
+async function queryOsvVulns(ecosystem, pkg, version, outerSignal) {
+  const timeout = AbortSignal.timeout(TIMEOUT_MS)
+  const signal = outerSignal ? AbortSignal.any([outerSignal, timeout]) : timeout
+  const response = await fetch(OSV_QUERY_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ package: { ecosystem, name: pkg }, version }),
+    signal,
+  })
+  if (!response.ok) {
+    throw new Error(`OSV 接口返回 HTTP ${response.status}`)
+  }
+  const data = await response.json()
+  return (Array.isArray(data?.vulns) ? data.vulns : []).map((vuln) => normalizeVuln(vuln, pkg))
+}
+
+const vulnDetailCache = new Map()
+
+/** 批量接口只返回 {id, modified} 摘要，需要按 id 拉取完整记录（带进程内缓存）。 */
+async function fetchVulnDetail(id, outerSignal) {
+  if (vulnDetailCache.has(id)) return vulnDetailCache.get(id)
+  const timeout = AbortSignal.timeout(TIMEOUT_MS)
+  const signal = outerSignal ? AbortSignal.any([outerSignal, timeout]) : timeout
+  const response = await fetch(`${OSV_VULN_URL}/${encodeURIComponent(id)}`, { signal })
+  if (!response.ok) {
+    throw new Error(`OSV 漏洞详情接口返回 HTTP ${response.status}`)
+  }
+  const data = await response.json()
+  if (!data || typeof data !== 'object') throw new Error(`OSV 漏洞详情格式异常：${id}`)
+  vulnDetailCache.set(id, data)
+  return data
+}
+
+async function queryOsvBatchChunk(deps, outerSignal) {
+  const timeout = AbortSignal.timeout(BATCH_TIMEOUT_MS)
+  const signal = outerSignal ? AbortSignal.any([outerSignal, timeout]) : timeout
+  const response = await fetch(OSV_BATCH_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      queries: deps.map((dep) => ({
+        package: { ecosystem: dep.ecosystem, name: dep.package },
+        version: dep.version,
+      })),
+    }),
+    signal,
+  })
+  if (!response.ok) {
+    throw new Error(`OSV 批量接口返回 HTTP ${response.status}`)
+  }
+  const data = await response.json()
+  const list = Array.isArray(data?.results) ? data.results : []
+  if (list.length !== deps.length) {
+    throw new Error('OSV 批量接口返回条数与请求不一致')
+  }
+  const ids = new Set()
+  for (const result of list) {
+    for (const stub of Array.isArray(result?.vulns) ? result.vulns : []) {
+      if (typeof stub?.id === 'string' && stub.id) ids.add(stub.id)
+    }
+  }
+  const details = new Map()
+  try {
+    await mapLimit([...ids], DETAIL_CONCURRENCY, async (id) => {
+      details.set(id, await fetchVulnDetail(id, outerSignal))
+    })
+  } catch (error) {
+    // 任一详情拉取失败都退化为逐个查询，避免漏报漏洞
+    throw new Error(`OSV 漏洞详情拉取失败：${error?.message ?? error}`)
+  }
+  return deps.map((dep, index) => {
+    const result = list[index] ?? {}
+    if (result.error) return { dep, error: String(result.error) }
+    const raw = Array.isArray(result.vulns) ? result.vulns : []
+    const vulns = raw.map((stub) => normalizeVuln(details.get(stub?.id), dep.package))
+    return { dep, vulns }
+  })
+}
+
+/** 批量查询依赖漏洞（每批 100 个）；批量接口失败时退化为逐个查询，单个依赖失败只影响自身。 */
+async function queryOsvDeps(deps, outerSignal) {
+  const outcomes = new Array(deps.length)
+  const chunks = []
+  for (let i = 0; i < deps.length; i += OSV_BATCH_SIZE) {
+    chunks.push({ start: i, items: deps.slice(i, i + OSV_BATCH_SIZE) })
+  }
+  await mapLimit(chunks, 2, async (chunk) => {
+    let results
+    try {
+      results = await queryOsvBatchChunk(chunk.items, outerSignal)
+    } catch {
+      results = await mapLimit(chunk.items, QUERY_CONCURRENCY, async (dep) => {
+        try {
+          return { dep, vulns: await queryOsvVulns(dep.ecosystem, dep.package, dep.version, outerSignal) }
+        } catch (error) {
+          return { dep, error: error?.message ?? String(error) }
+        }
+      })
+    }
+    results.forEach((item, offset) => {
+      outcomes[chunk.start + offset] = item
+    })
+  })
+  return outcomes
+}
+
+export const vulnLookupTool = {
+  name: 'vuln_lookup',
+  description:
+    '查询某个开源组件指定版本在 OSV 公开漏洞库中的已知漏洞（CVE/GHSA），并用 EPSS（被利用概率）与 CISA KEV（已被真实利用清单）排风险优先级，返回严重度与修复版本。当用户询问某个依赖或组件是否安全、有哪些已知漏洞、要不要升级时调用。只查询公开漏洞情报，不扫描目标、不验证利用。',
+  parameters: {
+    type: 'object',
+    properties: {
+      ecosystem: {
+        type: 'string',
+        description: '包生态（OSV 名称），例如 npm、PyPI、Maven、Go、NuGet、RubyGems、crates.io',
+      },
+      package: { type: 'string', description: '开源包名，例如 lodash' },
+      version: { type: 'string', description: '版本号，例如 4.17.20' },
+    },
+    required: ['ecosystem', 'package', 'version'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string' },
+        query: { type: 'string' },
+        count: { type: 'number' },
+        vulns: { type: 'array', items: VULN_SCHEMA },
+      },
+      required: ['text', 'query', 'count', 'vulns'],
+    },
+    render: (_args, value) => [{ type: 'text', text: value.text }],
+    presentationMeta: (_args, value) => ({
+      kind: 'vuln-lookup',
+      query: value.query,
+      count: value.count,
+      vulns: value.vulns,
+    }),
+  },
+  async execute(args, exec) {
+    const ecosystem = String(args?.ecosystem ?? '').trim()
+    const pkg = String(args?.package ?? '').trim()
+    const version = String(args?.version ?? '').trim()
+    if (!ecosystem || !pkg || !version) {
+      throw new Error('vuln_lookup 需要 ecosystem、package、version 三个非空参数')
+    }
+    const raw = await queryOsvVulns(ecosystem, pkg, version, exec?.signal)
+    await enrichVulns(raw, exec?.signal)
+    const vulns = sortVulns(raw)
+    return {
+      text: summarize({ ecosystem, pkg, version }, vulns),
+      query: `${pkg}@${version} (${ecosystem})`,
+      count: vulns.length,
+      vulns,
+    }
+  },
+}
+
+// ---------- 依赖清单批量扫描 ----------
+
+const EXACT_VERSION_RE = /^[\^~=]?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/
+
+function parseVersionSpec(spec) {
+  const match = EXACT_VERSION_RE.exec(String(spec ?? '').trim())
+  return match ? match[1] : null
+}
+
+function parsePackageJson(text) {
+  const data = JSON.parse(text)
+  const deps = []
+  const skipped = []
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    const group = data?.[field]
+    if (!group || typeof group !== 'object') continue
+    for (const [pkg, spec] of Object.entries(group)) {
+      const version = parseVersionSpec(spec)
+      if (version) deps.push({ ecosystem: 'npm', package: pkg, version })
+      else skipped.push(`${pkg}（${String(spec)}）`)
+    }
+  }
+  return { deps, skipped }
+}
+
+function parsePackageLock(text) {
+  const data = JSON.parse(text)
+  const deps = []
+  const skipped = []
+  const meta = { lockfileVersion: Number(data?.lockfileVersion) || 0, direct: 0, transitive: 0 }
+  const packages = data?.packages
+  if (packages && typeof packages === 'object') {
+    const root = packages[''] ?? {}
+    const directNames = new Set(
+      ['dependencies', 'devDependencies', 'optionalDependencies']
+        .flatMap((field) => Object.keys(root?.[field] ?? {}))
+        .map((name) => name.toLowerCase()),
+    )
+    for (const [key, info] of Object.entries(packages)) {
+      if (!key.startsWith('node_modules/') || info?.link === true) continue
+      const name = key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length)
+      const version = String(info?.version ?? '').trim()
+      if (!/^\d+\.\d+\.\d+/.test(version)) {
+        skipped.push(`${name}（${version || '缺少 version 字段'}）`)
+        continue
+      }
+      deps.push({ ecosystem: 'npm', package: name, version, direct: directNames.has(name.toLowerCase()) })
+    }
+    return { deps, skipped, meta }
+  }
+  // lockfile v1：dependencies 为嵌套树，没有根依赖清单，无法区分直接/传递依赖
+  meta.direct = null
+  const walk = (tree) => {
+    for (const [pkg, info] of Object.entries(tree ?? {})) {
+      const version = String(info?.version ?? '').trim()
+      if (/^\d+\.\d+\.\d+/.test(version)) deps.push({ ecosystem: 'npm', package: pkg, version })
+      if (info?.dependencies) walk(info.dependencies)
+    }
+  }
+  walk(data?.dependencies)
+  return { deps, skipped, meta }
+}
+
+function parseRequirements(text) {
+  const deps = []
+  const skipped = []
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim()
+    if (!line || line.startsWith('-')) continue
+    const match = /^([A-Za-z0-9_.-]+)(\[[^\]]*\])?\s*===?\s*([0-9][0-9A-Za-z.+!-]*)$/.exec(line)
+    if (match) deps.push({ ecosystem: 'PyPI', package: match[1], version: match[3] })
+    else skipped.push(line.slice(0, 60))
+  }
+  return { deps, skipped }
+}
+
+function detectManifestKind(file) {
+  const fileName = basename(file).toLowerCase()
+  if (fileName === 'package.json') return 'npm-package'
+  if (fileName === 'package-lock.json' || fileName === 'npm-shrinkwrap.json') return 'npm-lock'
+  if (/^requirements.*\.txt$/.test(fileName)) return 'requirements-txt'
+  return null
+}
+
+function uniqueDeps(deps) {
+  const seen = new Map()
+  const out = []
+  for (const dep of deps) {
+    const key = `${dep.ecosystem}:${dep.package}@${dep.version}`.toLowerCase()
+    const existing = seen.get(key)
+    if (existing) {
+      if (dep.direct) existing.direct = true
+      continue
+    }
+    const copy = { ...dep }
+    seen.set(key, copy)
+    out.push(copy)
+  }
+  return out
+}
+
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length)
+  let cursor = 0
+  const run = async () => {
+    while (cursor < items.length) {
+      const index = cursor++
+      results[index] = await worker(items[index])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run))
+  return results
+}
+
+function lockfileNote(kind, meta) {
+  if (kind !== 'npm-lock') return ''
+  const version = meta?.lockfileVersion ? ` v${meta.lockfileVersion}` : ''
+  const split = Number.isFinite(meta?.direct)
+    ? `，直接 ${meta.direct} 个 / 传递 ${meta.transitive} 个`
+    : '，含传递依赖'
+  return `（lockfile${version}${split}）`
+}
+
+function summarizeManifest(scan) {
+  const { manifest, scanned, skipped, failed, vulnerable } = scan
+  const head =
+    `扫描 ${manifest}${lockfileNote(scan.kind, scan.meta)}：解析 ${scanned} 个依赖` +
+    (skipped.length > 0 ? `，跳过 ${skipped.length} 个无法确定精确版本的条目` : '') +
+    '。'
+  const failNote = failed.length > 0 ? `另有 ${failed.length} 个依赖查询失败。` : ''
+  if (vulnerable.length === 0) {
+    return `${head}${failNote}未发现公开已知漏洞（仅代表 OSV 暂无记录，不等于绝对安全）。`
+  }
+  const top = vulnerable
+    .slice(0, 6)
+    .map((item) => {
+      const fixes = [...new Set(item.vulns.flatMap((vuln) => vuln.fixed))].sort((a, b) =>
+        a.localeCompare(b, 'en', { numeric: true }),
+      )
+      const kevCount = item.vulns.filter((vuln) => vuln.inKev).length
+      const epssTop = topEpss(item.vulns)
+      const fixText =
+        fixes.length > 0 ? `，修复版本 ${fixes.slice(0, 3).join('/')}${fixes.length > 3 ? ' 等' : ''}` : ''
+      return `${item.package}@${item.version}（${item.severity}，${item.vulns.length} 条${
+        kevCount > 0 ? `，含 ${kevCount} 条 KEV` : ''
+      }${epssTop >= 0 ? `，EPSS 最高 ${epssTop.toFixed(3)}` : ''}${fixText}）`
+    })
+    .join('；')
+  const kevTotal = vulnerable.filter((item) => item.vulns.some((vuln) => vuln.inKev)).length
+  const kevNote = kevTotal > 0 ? `其中 ${kevTotal} 个依赖含已在 CISA KEV 的漏洞，应最先处理；` : ''
+  const topRank = vulnerable.reduce((max, item) => Math.max(max, SEVERITY_RANK[item.severity] ?? 0), 0)
+  const highest = Object.keys(SEVERITY_RANK).find((name) => SEVERITY_RANK[name] === topRank) ?? 'UNKNOWN'
+  return `${head}${vulnerable.length} 个依赖命中公开已知漏洞，最高 ${highest}；${failNote}按风险优先级（KEV > 严重度 > EPSS）处理：${kevNote}${top}。`
+}
+
+function riskComparePackages(a, b) {
+  const aKev = a.vulns.filter((vuln) => vuln.inKev).length
+  const bKev = b.vulns.filter((vuln) => vuln.inKev).length
+  return (
+    Number(bKev > 0) - Number(aKev > 0) ||
+    bKev - aKev ||
+    SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] ||
+    topEpss(b.vulns) - topEpss(a.vulns) ||
+    b.vulns.length - a.vulns.length ||
+    a.package.localeCompare(b.package)
+  )
+}
+
+export const vulnScanManifestTool = {
+  name: 'vuln_scan_manifest',
+  description:
+    '批量扫描项目依赖清单文件（package.json、package-lock.json / npm-shrinkwrap.json、requirements.txt），逐项查询 OSV 公开漏洞库，并用 EPSS 与 CISA KEV 排出风险优先级（KEV 已利用 > 严重度 > EPSS），返回存在已知漏洞的依赖、严重度与修复版本。扫描 package-lock.json 时解析实际安装版本，覆盖直接依赖与传递依赖（自动区分直接/传递并统计数量）。当用户想检查整个项目或仓库的依赖是否安全、做一次依赖体检、或想知道传递依赖有没有漏洞时调用。只读取本地清单并查询公开漏洞情报，不修改文件、不扫描网络目标。',
+  parameters: {
+    type: 'object',
+    properties: {
+      path: {
+        type: 'string',
+        description: '依赖清单文件路径，支持相对当前工作目录的相对路径或绝对路径',
+      },
+    },
+    required: ['path'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string' },
+        manifest: { type: 'string' },
+        kind: { type: 'string' },
+        scanned: { type: 'number' },
+        skipped: { type: 'array', items: { type: 'string' } },
+        failed: { type: 'array', items: { type: 'string' } },
+        vulnerable: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              package: { type: 'string' },
+              version: { type: 'string' },
+              ecosystem: { type: 'string' },
+              severity: { type: 'string' },
+              vulns: { type: 'array', items: VULN_SCHEMA },
+            },
+            required: ['package', 'version', 'ecosystem', 'severity', 'vulns'],
+          },
+        },
+      },
+      required: ['text', 'manifest', 'kind', 'scanned', 'skipped', 'failed', 'vulnerable'],
+    },
+    render: (_args, value) => [{ type: 'text', text: value.text }],
+    presentationMeta: (_args, value) => ({
+      kind: 'vuln-scan',
+      manifest: value.manifest,
+      scanned: value.scanned,
+      vulnerable: value.vulnerable.map((item) => ({
+        package: item.package,
+        version: item.version,
+        severity: item.severity,
+        count: item.vulns.length,
+        kevCount: item.vulns.filter((vuln) => vuln.inKev).length,
+        topEpss: topEpss(item.vulns) >= 0 ? topEpss(item.vulns).toFixed(3) : '',
+      })),
+    }),
+  },
+  async execute(args, exec) {
+    const scan = await runScan(args?.path, exec?.signal)
+    return {
+      text: summarizeManifest(scan),
+      manifest: scan.manifest,
+      kind: scan.kind,
+      scanned: scan.scanned,
+      skipped: scan.skipped,
+      failed: scan.failed,
+      vulnerable: scan.vulnerable,
+    }
+  },
+}
+
+async function runScan(rawPathArg, signal) {
+  const rawPath = String(rawPathArg ?? '').trim()
+  if (!rawPath) {
+    throw new Error('需要 path 参数（依赖清单文件的路径）')
+  }
+  const manifest = resolve(rawPath)
+  const kind = detectManifestKind(manifest)
+  if (!kind) {
+    throw new Error(
+      '暂不支持的清单格式：目前支持 package.json、package-lock.json、npm-shrinkwrap.json、requirements*.txt（yarn.lock / pnpm-lock.yaml 暂不支持）',
+    )
+  }
+  let content
+  try {
+    content = await readFile(manifest, 'utf8')
+  } catch (error) {
+    throw new Error(`读取清单文件失败：${manifest}（${error?.code ?? error?.message ?? error}）`)
+  }
+  let parsed
+  try {
+    parsed =
+      kind === 'requirements-txt'
+        ? parseRequirements(content)
+        : kind === 'npm-package'
+          ? parsePackageJson(content)
+          : parsePackageLock(content)
+  } catch (error) {
+    throw new Error(`解析清单文件失败：${error?.message ?? error}`)
+  }
+  let deps = uniqueDeps(parsed.deps)
+  const skipped = [...parsed.skipped]
+  const meta = parsed.meta ? { ...parsed.meta } : {}
+  if (kind === 'npm-lock') {
+    if (meta.direct === null) {
+      meta.transitive = deps.length
+    } else {
+      const directCount = deps.filter((dep) => dep.direct).length
+      meta.direct = directCount
+      meta.transitive = deps.length - directCount
+    }
+  }
+  const limit = kind === 'npm-lock' ? MAX_LOCK_DEPS : MAX_DEPS
+  if (deps.length > limit) {
+    skipped.push(`其余 ${deps.length - limit} 个依赖超出单次扫描上限（${limit}），已截断`)
+    deps = deps.slice(0, limit)
+  }
+  const results = await queryOsvDeps(deps, signal)
+  const allVulns = results.flatMap((item) => (item.error ? [] : item.vulns))
+  try {
+    await enrichVulns(allVulns, signal)
+  } catch {
+    // EPSS/KEV 富化失败不阻断主流程
+  }
+  const failed = []
+  const vulnerable = []
+  const clean = []
+  for (const item of results) {
+    if (item.error) {
+      failed.push(`${item.dep.package}@${item.dep.version}（${item.error}）`)
+      continue
+    }
+    if (item.vulns.length === 0) {
+      clean.push(`${item.dep.package}@${item.dep.version}`)
+      continue
+    }
+    const vulns = sortVulns(item.vulns)
+    const severity = vulns.reduce(
+      (top, vuln) => (SEVERITY_RANK[vuln.severity] > SEVERITY_RANK[top] ? vuln.severity : top),
+      'UNKNOWN',
+    )
+    vulnerable.push({
+      package: item.dep.package,
+      version: item.dep.version,
+      ecosystem: item.dep.ecosystem,
+      severity,
+      vulns,
+    })
+  }
+  vulnerable.sort(riskComparePackages)
+  return { manifest, kind, meta, scanned: deps.length, skipped, failed, vulnerable, clean }
+}
+
+// ---------- Markdown 漏洞报告 ----------
+
+function mdCell(value, max = 120) {
+  const text = String(value ?? '')
+    .replace(/\|/g, '\\|')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+function stampOf(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+}
+
+function depFixList(item) {
+  return [...new Set(item.vulns.flatMap((vuln) => vuln.fixed))].sort((a, b) =>
+    a.localeCompare(b, 'en', { numeric: true }),
+  )
+}
+
+function buildMarkdown(scan) {
+  const lines = []
+  const generatedAt = new Date()
+  const totalVulns = scan.vulnerable.reduce((sum, item) => sum + item.vulns.length, 0)
+  const kevVulns = scan.vulnerable.reduce(
+    (sum, item) => sum + item.vulns.filter((vuln) => vuln.inKev).length,
+    0,
+  )
+  const kevDeps = scan.vulnerable.filter((item) => item.vulns.some((vuln) => vuln.inKev)).length
+
+  const lockDetail =
+    scan.kind === 'npm-lock'
+      ? `，lockfile${scan.meta?.lockfileVersion ? ` v${scan.meta.lockfileVersion}` : ''}` +
+        (Number.isFinite(scan.meta?.direct)
+          ? `，直接依赖 ${scan.meta.direct} 个 / 传递依赖 ${scan.meta.transitive} 个`
+          : '，含传递依赖')
+      : ''
+  lines.push('# 依赖漏洞扫描报告', '')
+  lines.push(`- 生成时间：${generatedAt.toISOString().replace('T', ' ').replace(/\.\d+Z$/, '')} UTC`)
+  lines.push(`- 依赖清单：\`${scan.manifest}\`（${scan.kind}${lockDetail}）`)
+  lines.push(`- 解析依赖：${scan.scanned} 个（命中 ${scan.vulnerable.length} 个，未命中 ${scan.clean.length} 个，查询失败 ${scan.failed.length} 个）`)
+  lines.push(`- 命中漏洞：共 ${totalVulns} 条（按依赖条目计），其中 CISA KEV ${kevVulns} 条，涉及 ${kevDeps} 个依赖`)
+  lines.push(`- 跳过条目：${scan.skipped.length} 个（无法确定精确版本）`)
+  lines.push('')
+  lines.push('> 排序规则：**CISA KEV 已利用 > 严重度（CVSS）> EPSS（被利用概率）**。EPSS 取值 0~1，越高表示未来 30 天越可能被利用。')
+  lines.push('')
+
+  if (scan.vulnerable.length > 0) {
+    lines.push('## 修复顺序总览', '')
+    lines.push('| 优先级 | 依赖 | 最高严重度 | 漏洞数 | 其中 KEV | 最高 EPSS | 建议修复版本 |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- |')
+    scan.vulnerable.forEach((item, index) => {
+      const fixes = depFixList(item)
+      const epssTop = topEpss(item.vulns)
+      const fixText = fixes.length > 0 ? fixes.slice(0, 3).join(' / ') + (fixes.length > 3 ? ' 等' : '') : '—'
+      lines.push(
+        `| ${index + 1} | \`${item.package}@${item.version}\` | ${item.severity} | ${item.vulns.length} | ${
+          item.vulns.filter((vuln) => vuln.inKev).length
+        } | ${epssTop >= 0 ? epssTop.toFixed(3) : '—'} | ${mdCell(fixText, 80)} |`,
+      )
+    })
+    lines.push('')
+
+    lines.push('## 漏洞明细', '')
+    scan.vulnerable.forEach((item, index) => {
+      const fixes = depFixList(item)
+      lines.push(`### ${index + 1}. ${item.package}@${item.version}`, '')
+      lines.push(`- 生态：${item.ecosystem}；最高严重度：${item.severity}；漏洞 ${item.vulns.length} 条（KEV ${item.vulns.filter((vuln) => vuln.inKev).length} 条）`)
+      lines.push(`- 建议升级到：${fixes.length > 0 ? fixes.slice(0, 3).join(' / ') + (fixes.length > 3 ? ' 等' : '') : '暂无修复版本，需评估替代方案或缓解措施'}`)
+      lines.push('')
+      lines.push('| 编号 | CVE | 严重度 | CVSS | EPSS | KEV | 修复版本 | 摘要 |')
+      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |')
+      for (const vuln of item.vulns) {
+        lines.push(
+          `| ${mdCell(vuln.id, 40)} | ${mdCell(vuln.cves.join(' ') || '—', 60)} | ${vuln.severity} | ${mdCell(
+            vuln.score || '—',
+            60,
+          )} | ${vuln.epss || '—'} | ${vuln.inKev ? '是' : '否'} | ${mdCell(
+            vuln.fixed.length > 0 ? vuln.fixed.slice(0, 3).join(' / ') + (vuln.fixed.length > 3 ? ' 等' : '') : '—',
+            60,
+          )} | ${mdCell(vuln.summary, 140)} |`,
+        )
+      }
+      lines.push('')
+    })
+  } else {
+    lines.push('## 扫描结果', '', '未发现公开已知漏洞（仅代表 OSV 暂无记录，不等于绝对安全）。', '')
+  }
+
+  if (scan.clean.length > 0) {
+    lines.push('## 未发现已知漏洞的依赖', '')
+    for (const dep of scan.clean) lines.push(`- \`${dep}\``)
+    lines.push('')
+  }
+
+  if (scan.skipped.length > 0) {
+    lines.push('## 跳过的条目', '')
+    for (const item of scan.skipped) lines.push(`- ${mdCell(item, 140)}`)
+    lines.push('')
+  }
+
+  if (scan.failed.length > 0) {
+    lines.push('## 查询失败的依赖', '')
+    for (const item of scan.failed) lines.push(`- ${mdCell(item, 160)}`)
+    lines.push('')
+  }
+
+  lines.push('## 说明与边界', '')
+  lines.push('- 数据来源：OSV（漏洞与修复版本）、FIRST EPSS（利用概率）、CISA KEV（已被真实利用清单），均为公开数据。')
+  if (scan.kind === 'npm-lock') {
+    lines.push('- 本次扫描对象是 lockfile，解析的是实际安装的精确版本，已覆盖直接依赖与传递依赖；结果仍以包管理器实际安装的依赖树为准。')
+  } else {
+    lines.push('- 清单中 `^`、`~` 等前缀按声明的下界精确版本查询；本次结果对应清单声明版本，不一定等于实际安装解析出的版本。若存在 package-lock.json，请优先扫描 lockfile 以覆盖传递依赖。')
+  }
+  lines.push('- 本报告只做漏洞情报汇总，不扫描任何网络目标、不验证利用；未命中不代表绝对安全。')
+  lines.push('')
+
+  return lines.join('\n')
+}
+
+export const vulnReportTool = {
+  name: 'vuln_report',
+  description:
+    '扫描依赖清单（package.json、package-lock.json / npm-shrinkwrap.json、requirements.txt）并生成一份 Markdown 漏洞报告文件：包含修复顺序总览表、逐条漏洞明细（CVE/GHSA、严重度、CVSS、EPSS、KEV、修复版本）、未命中依赖、跳过项与免责声明，返回报告文件路径。扫描 package-lock.json 时覆盖直接与传递依赖。当用户想要导出/保存/生成漏洞报告、要发给同事或留档时调用。只写入 .md 文件，默认写到清单所在目录。',
+  parameters: {
+    type: 'object',
+    properties: {
+      path: {
+        type: 'string',
+        description: '依赖清单文件路径，支持相对当前工作目录的相对路径或绝对路径',
+      },
+      output: {
+        type: 'string',
+        description: '可选。报告输出路径（需以 .md 结尾）；省略时在清单所在目录生成 vuln-report-YYYYMMDD-HHmmss.md',
+      },
+    },
+    required: ['path'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string' },
+        reportPath: { type: 'string' },
+        manifest: { type: 'string' },
+        scanned: { type: 'number' },
+        vulnerableCount: { type: 'number' },
+        vulnCount: { type: 'number' },
+        kevCount: { type: 'number' },
+        skippedCount: { type: 'number' },
+        failedCount: { type: 'number' },
+      },
+      required: [
+        'text',
+        'reportPath',
+        'manifest',
+        'scanned',
+        'vulnerableCount',
+        'vulnCount',
+        'kevCount',
+        'skippedCount',
+        'failedCount',
+      ],
+    },
+    render: (_args, value) => [{ type: 'text', text: value.text }],
+    presentationMeta: (_args, value) => ({
+      kind: 'vuln-report',
+      reportPath: value.reportPath,
+      vulnerableCount: value.vulnerableCount,
+      vulnCount: value.vulnCount,
+      kevCount: value.kevCount,
+    }),
+  },
+  async execute(args, exec) {
+    const outputRaw = String(args?.output ?? '').trim()
+    const scan = await runScan(args?.path, exec?.signal)
+    const reportPath = outputRaw
+      ? resolve(outputRaw)
+      : join(dirname(scan.manifest), `vuln-report-${stampOf()}.md`)
+    if (!/\.(md|markdown)$/i.test(reportPath)) {
+      throw new Error('报告输出路径需要以 .md 结尾')
+    }
+    const markdown = buildMarkdown(scan)
+    try {
+      await mkdir(dirname(reportPath), { recursive: true })
+      await writeFile(reportPath, markdown, 'utf8')
+    } catch (error) {
+      throw new Error(`写入报告失败：${reportPath}（${error?.code ?? error?.message ?? error}）`)
+    }
+    const vulnCount = scan.vulnerable.reduce((sum, item) => sum + item.vulns.length, 0)
+    const kevCount = scan.vulnerable.reduce(
+      (sum, item) => sum + item.vulns.filter((vuln) => vuln.inKev).length,
+      0,
+    )
+    const text =
+      `已生成漏洞报告：${reportPath}（命中 ${scan.vulnerable.length} 个依赖，共 ${vulnCount} 条漏洞` +
+      (kevCount > 0 ? `，其中 ${kevCount} 条在 CISA KEV` : '') +
+      `；跳过 ${scan.skipped.length} 条，未命中 ${scan.clean.length} 个依赖）。` +
+      (scan.vulnerable.length > 0
+        ? `修复顺序：${scan.vulnerable.map((item) => `${item.package}@${item.version}（${item.severity}）`).join(' → ')}。`
+        : '')
+    return {
+      text,
+      reportPath,
+      manifest: scan.manifest,
+      scanned: scan.scanned,
+      vulnerableCount: scan.vulnerable.length,
+      vulnCount,
+      kevCount,
+      skippedCount: scan.skipped.length,
+      failedCount: scan.failed.length,
+    }
+  },
+}
+
+// ---------- 修复方案与执行（vuln_fix） ----------
+
+function parseSemver(value) {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(String(value ?? '').trim())
+  if (!match) return null
+  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), pre: match[4] ?? '' }
+}
+
+function compareSemver(a, b) {
+  const pa = typeof a === 'string' ? parseSemver(a) : a
+  const pb = typeof b === 'string' ? parseSemver(b) : b
+  if (!pa || !pb) return 0
+  return (
+    pa.major - pb.major ||
+    pa.minor - pb.minor ||
+    pa.patch - pb.patch ||
+    (pa.pre === pb.pre ? 0 : pa.pre === '' ? 1 : pb.pre === '' ? -1 : pa.pre.localeCompare(pb.pre))
+  )
+}
+
+function formatSemver(v) {
+  return `${v.major}.${v.minor}.${v.patch}${v.pre ? `-${v.pre}` : ''}`
+}
+
+function isBreakingUpgrade(current, target) {
+  const cur = parseSemver(current)
+  const tgt = parseSemver(target)
+  if (!cur || !tgt) return false
+  if (tgt.major !== cur.major) return true
+  if (cur.major === 0 && tgt.minor !== cur.minor) return true
+  return false
+}
+
+/** 在候选版本上复查 OSV，若仍有漏洞则继续抬升，直到清零或没有更高修复版本。 */
+async function computeFixTarget(item, signal) {
+  let vulns = item.vulns
+  let target = ''
+  for (let round = 0; round < 6; round += 1) {
+    const base = target || item.version
+    const picks = []
+    for (const vuln of vulns) {
+      const candidates = vuln.fixed
+        .map((fix) => parseSemver(fix))
+        .filter((parsed) => parsed && compareSemver(parsed, base) > 0)
+        .sort(compareSemver)
+      picks.push(candidates[0] ?? null)
+    }
+    if (picks.length === 0 || picks.some((pick) => pick === null)) {
+      return { target, verified: false }
+    }
+    const winner = picks.reduce((max, cur) => (compareSemver(cur, max) > 0 ? cur : max), picks[0])
+    const nextTarget = formatSemver(winner)
+    if (target && compareSemver(nextTarget, target) <= 0) return { target, verified: false }
+    target = nextTarget
+    let check
+    try {
+      check = await queryOsvVulns(item.ecosystem, item.package, target, signal)
+    } catch {
+      return { target, verified: false }
+    }
+    if (check.length === 0) return { target, verified: true }
+    vulns = check
+  }
+  return { target, verified: false }
+}
+
+/** 为每个存在漏洞的依赖计算“能清掉全部漏洞的最低目标版本”与等效命令。 */
+async function buildFixPlan(scan, signal) {
+  const outcomes = await mapLimit(scan.vulnerable, QUERY_CONCURRENCY, async (item) => ({
+    item,
+    computed: await computeFixTarget(item, signal),
+  }))
+  const plan = []
+  const manual = []
+  for (const { item, computed } of outcomes) {
+    if (computed.target) {
+      const breaking = isBreakingUpgrade(item.version, computed.target)
+      const command =
+        item.ecosystem === 'npm'
+          ? `npm install ${item.package}@${computed.target}`
+          : `pip install -U ${item.package}==${computed.target}`
+      plan.push({
+        package: item.package,
+        current: item.version,
+        target: computed.target,
+        breaking,
+        fixable: true,
+        verified: computed.verified,
+        vulns: item.vulns.length,
+        command,
+      })
+    } else {
+      manual.push(
+        `${item.package}@${item.version}（${item.vulns.length} 条漏洞，OSV 未给出高于当前版本的修复版本，需手动评估替代方案或缓解措施）`,
+      )
+      plan.push({
+        package: item.package,
+        current: item.version,
+        target: '',
+        breaking: false,
+        fixable: false,
+        verified: false,
+        vulns: item.vulns.length,
+        command: '',
+      })
+    }
+  }
+  return { plan, manual }
+}
+
+async function rewritePackageJson(file, plan) {
+  const raw = await readFile(file, 'utf8')
+  const data = JSON.parse(raw)
+  const indentMatch = /\n([ \t]+)"/.exec(raw)
+  const indent = indentMatch ? indentMatch[1] : 2
+  const targets = new Map(plan.filter((item) => item.fixable).map((item) => [item.package.toLowerCase(), item]))
+  let changed = false
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    const group = data?.[field]
+    if (!group || typeof group !== 'object') continue
+    for (const key of Object.keys(group)) {
+      const entry = targets.get(key.toLowerCase())
+      if (!entry) continue
+      const currentSpec = String(group[key])
+      const specMatch = /^([\^~=]?)(?:v?)(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(currentSpec.trim())
+      const prefix = specMatch ? specMatch[1] : ''
+      const nextSpec = `${prefix}${entry.target}`
+      if (nextSpec !== currentSpec) {
+        group[key] = nextSpec
+        changed = true
+      }
+    }
+  }
+  if (changed) {
+    await writeFile(file, `${JSON.stringify(data, null, indent)}\n`, 'utf8')
+  }
+  return changed
+}
+
+async function rewriteRequirements(file, plan) {
+  const raw = await readFile(file, 'utf8')
+  const targets = new Map(plan.filter((item) => item.fixable).map((item) => [item.package.toLowerCase(), item]))
+  let changed = false
+  const out = raw.split(/\r?\n/).map((line) => {
+    const match = /^(\s*)([A-Za-z0-9_.-]+)(\[[^\]]*\])?\s*(===?)\s*([0-9][0-9A-Za-z.+!-]*)(\s*(?:#.*)?)$/.exec(line)
+    if (!match) return line
+    const entry = targets.get(match[2].toLowerCase())
+    if (!entry || entry.target === match[5]) return line
+    changed = true
+    return `${match[1]}${match[2]}${match[3] ?? ''}${match[4]}${entry.target}${match[6] ?? ''}`
+  })
+  if (changed) {
+    await writeFile(file, out.join('\n'), 'utf8')
+  }
+  return changed
+}
+
+function tailText(text, max = 300) {
+  const oneLine = String(text ?? '').replace(/\s+/g, ' ').trim()
+  return oneLine.length > max ? `…${oneLine.slice(-max)}` : oneLine
+}
+
+async function runNpmInstall(cwd) {
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+  try {
+    const { stdout, stderr } = await execFileAsync(npmCmd, ['install', '--no-audit', '--no-fund'], {
+      cwd,
+      timeout: 240000,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+      shell: process.platform === 'win32',
+    })
+    return { ok: true, note: tailText(stderr || stdout, 200) }
+  } catch (error) {
+    const detail = error?.stderr || error?.stdout || error?.message || String(error)
+    return { ok: false, note: tailText(detail, 400) }
+  }
+}
+
+export const vulnFixTool = {
+  name: 'vuln_fix',
+  description:
+    '为依赖清单生成漏洞修复方案，并在用户明确确认后执行修复。默认 apply=false 为 dry-run：只扫描并返回修复计划（每个依赖从什么版本升到什么版本、是否跨大版本、将执行的命令），不修改任何文件。只有用户明确同意方案后，才可传 apply=true：先备份清单（.bak 时间戳文件），再修改 package.json 或 requirements*.txt 的版本声明，并在 install=true 时对 package.json 所在目录执行 npm install；随后自动复扫对比漏洞数。不支持直接改 lockfile（lockfile 由包管理器维护）。不允许在未确认时直接 apply。',
+  parameters: {
+    type: 'object',
+    properties: {
+      path: {
+        type: 'string',
+        description: '依赖清单文件路径（package.json 或 requirements*.txt），支持相对或绝对路径',
+      },
+      apply: {
+        type: 'boolean',
+        description: '是否应用修复。默认 false（dry-run，只输出方案和命令）。仅在用户明确确认方案后设为 true',
+      },
+      install: {
+        type: 'boolean',
+        description: '是否在修改 package.json 后执行 npm install（仅 npm 且 apply=true 时有效，默认 false）。会自动生成/更新 lockfile',
+      },
+    },
+    required: ['path'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string' },
+        mode: { type: 'string' },
+        manifest: { type: 'string' },
+        kind: { type: 'string' },
+        plan: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              package: { type: 'string' },
+              current: { type: 'string' },
+              target: { type: 'string' },
+              breaking: { type: 'boolean' },
+              fixable: { type: 'boolean' },
+              verified: { type: 'boolean' },
+              vulns: { type: 'number' },
+              command: { type: 'string' },
+            },
+            required: ['package', 'current', 'target', 'breaking', 'fixable', 'verified', 'vulns', 'command'],
+          },
+        },
+        manual: { type: 'array', items: { type: 'string' } },
+        commands: { type: 'array', items: { type: 'string' } },
+        applied: { type: 'boolean' },
+        backupPath: { type: 'string' },
+        installRan: { type: 'boolean' },
+        installOk: { type: 'boolean' },
+        installNote: { type: 'string' },
+        rechecked: { type: 'boolean' },
+        beforeVulnerable: { type: 'number' },
+        beforeVulnCount: { type: 'number' },
+        afterVulnerable: { type: 'number' },
+        afterVulnCount: { type: 'number' },
+        remaining: { type: 'array', items: { type: 'string' } },
+      },
+      required: [
+        'text',
+        'mode',
+        'manifest',
+        'kind',
+        'plan',
+        'manual',
+        'commands',
+        'applied',
+        'backupPath',
+        'installRan',
+        'installOk',
+        'installNote',
+        'rechecked',
+        'beforeVulnerable',
+        'beforeVulnCount',
+        'afterVulnerable',
+        'afterVulnCount',
+        'remaining',
+      ],
+    },
+    render: (_args, value) => [{ type: 'text', text: value.text }],
+    presentationMeta: (_args, value) => ({
+      kind: 'vuln-fix',
+      mode: value.mode,
+      manifest: value.manifest,
+      beforeVulnerable: value.beforeVulnerable,
+      afterVulnerable: value.afterVulnerable,
+      applied: value.applied,
+    }),
+  },
+  async execute(args, exec) {
+    const rawPath = String(args?.path ?? '').trim()
+    const apply = args?.apply === true
+    const install = args?.install === true
+    if (!rawPath) {
+      throw new Error('vuln_fix 需要 path 参数（依赖清单文件的路径）')
+    }
+    if (install && !apply) {
+      throw new Error('install=true 必须与 apply=true 一起使用：请先用默认 dry-run 生成方案并请用户确认')
+    }
+    const manifest = resolve(rawPath)
+    const kind = detectManifestKind(manifest)
+    if (!kind) {
+      throw new Error('暂不支持的清单格式：目前支持 package.json、requirements*.txt（lockfile 请用 vuln_scan_manifest 扫描）')
+    }
+    if (kind === 'npm-lock') {
+      throw new Error(
+      'vuln_fix 不能直接修改 lockfile：请对同目录的 package.json 执行修复并运行 npm install，或在该目录运行 npm audit fix，由包管理器生成新的 lockfile',
+    )
+    }
+    const scan = await runScan(manifest, exec?.signal)
+    const { plan, manual } = await buildFixPlan(scan, exec?.signal)
+    const beforeVulnerable = scan.vulnerable.length
+    const beforeVulnCount = scan.vulnerable.reduce((sum, item) => sum + item.vulns.length, 0)
+    const dir = dirname(manifest)
+    const commands =
+      kind === 'npm-package'
+        ? [`cd "${dir}"`, 'npm install --no-audit --no-fund']
+        : [`cd "${dir}"`, `pip install -r ${basename(manifest)}`]
+
+    let applied = false
+    let backupPath = ''
+    let installRan = false
+    let installOk = false
+    let installNote = ''
+    if (apply && plan.some((item) => item.fixable)) {
+      backupPath = `${manifest}.bak-${stampOf()}`
+      await copyFile(manifest, backupPath)
+      const changed =
+        kind === 'npm-package' ? await rewritePackageJson(manifest, plan) : await rewriteRequirements(manifest, plan)
+      applied = changed
+      if (changed && kind === 'npm-package' && install) {
+        installRan = true
+        const result = await runNpmInstall(dir)
+        installOk = result.ok
+        installNote = result.note
+      }
+    }
+
+    let rechecked = false
+    let afterVulnerable = beforeVulnerable
+    let afterVulnCount = beforeVulnCount
+    let remaining = []
+    if (applied) {
+      const rescan = await runScan(manifest, exec?.signal)
+      rechecked = true
+      afterVulnerable = rescan.vulnerable.length
+      afterVulnCount = rescan.vulnerable.reduce((sum, item) => sum + item.vulns.length, 0)
+      remaining = rescan.vulnerable.map(
+        (item) => `${item.package}@${item.version}（${item.vulns.length} 条，最高 ${item.severity}）`,
+      )
+    }
+
+    const fixable = plan.filter((item) => item.fixable)
+    let text
+    if (!apply) {
+      if (beforeVulnerable === 0) {
+        text = `修复方案（dry-run）：${manifest} 未发现需要修复的已知漏洞依赖，无需操作。`
+      } else {
+        const lines = fixable.map(
+          (item) =>
+            `${item.package} ${item.current} → ${item.target}（${item.vulns} 条${item.breaking ? '，跨大版本需回归测试' : ''}${
+              item.verified ? '' : '，升级后可能仍有残留漏洞'
+            }）`,
+        )
+        text =
+          `修复方案（dry-run，尚未修改任何文件）：${manifest} 共 ${beforeVulnerable} 个依赖存在已知漏洞（${beforeVulnCount} 条），` +
+          `其中 ${fixable.length} 个可自动升级。计划：${lines.join('；')}。` +
+          (manual.length > 0 ? `需手动处理：${manual.join('；')}。` : '') +
+          `确认后将备份清单为 .bak 并修改 ${basename(manifest)}，npm 项目还可执行 npm install（${commands[commands.length - 1]}），随后自动复扫。` +
+          `请用户确认后再调用 vuln_fix 并传 apply=true。`
+      }
+    } else if (!applied) {
+      text =
+        beforeVulnerable === 0
+          ? `未执行修复：${manifest} 当前没有可自动修复的已知漏洞。`
+          : `未执行修复：没有可自动升级的依赖（见 manual 列表），请手动评估。`
+    } else {
+      const installText = installRan
+        ? installOk
+          ? '已执行 npm install 成功'
+          : `npm install 失败（${installNote}）`
+        : kind === 'npm-package'
+          ? '未执行安装（install=false），请稍后在清单目录运行 npm install'
+          : `未执行安装，请稍后在清单目录运行 pip install -r ${basename(manifest)}`
+      const resultText =
+        afterVulnerable === 0
+          ? `复扫结果：漏洞依赖 ${beforeVulnerable} → 0，漏洞条数 ${beforeVulnCount} → 0，已清零。`
+          : `复扫结果：漏洞依赖 ${beforeVulnerable} → ${afterVulnerable}，漏洞条数 ${beforeVulnCount} → ${afterVulnCount}，仍剩：${remaining.join('；')}。`
+      text = `已应用修复：修改 ${basename(manifest)}（备份：${backupPath}）；${installText}；${resultText}`
+    }
+
+    return {
+      text,
+      mode: apply ? 'applied' : 'dry-run',
+      manifest,
+      kind,
+      plan,
+      manual,
+      commands,
+      applied,
+      backupPath,
+      installRan,
+      installOk,
+      installNote,
+      rechecked,
+      beforeVulnerable,
+      beforeVulnCount,
+      afterVulnerable,
+      afterVulnCount,
+      remaining,
+    }
+  },
+}
+
+// ---------- 授权资产扫描（asset_scan） ----------
+// 边界：只做 TCP 连通性、TLS 证书与 HTTP HEAD 响应头/服务横幅等非侵入式指纹；
+// 不验证或利用漏洞、不发送攻击载荷、不尝试登录、不做目录爆破或压力测试。
+
+const ASSET_DEFAULT_PORTS = [80, 443, 22, 8080, 8443]
+const TLS_PORTS = new Set([443, 8443, 9443])
+const ASSET_MAX_HOSTS = 64
+const ASSET_MAX_PORTS = 24
+const ASSET_MAX_CHECKS = 1200
+const ASSET_CONCURRENCY = 8
+const ASSET_TIMEOUT_MS = 1500
+const ASSET_HTTP_TIMEOUT_MS = 1200
+const ASSET_MAX_RESOLVE = 4
+
+function ipv4ToInt(ip) {
+  const parts = ip.split('.').map(Number)
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null
+  return ((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]
+}
+
+function intToIpv4(value) {
+  return [24, 16, 8, 0].map((shift) => (value >>> shift) & 255).join('.')
+}
+
+function expandCidr(cidr) {
+  const [ip, prefixRaw] = cidr.split('/')
+  const base = ipv4ToInt(ip)
+  const prefix = Number(prefixRaw)
+  if (base === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
+    throw new Error(`IPv4 CIDR 格式无效：${cidr}`)
+  }
+  const size = 2 ** (32 - prefix)
+  if (size > ASSET_MAX_HOSTS + 2) {
+    throw new Error(`目标数量超限：网段 ${cidr} 包含 ${size} 个地址，单次扫描最多 ${ASSET_MAX_HOSTS} 个目标，请拆分为更小的网段`)
+  }
+  let start = base
+  let end = base + size - 1
+  if (prefix <= 30) {
+    start += 1
+    end -= 1
+  }
+  const out = []
+  for (let value = start; value <= end; value += 1) out.push(intToIpv4(value))
+  return out
+}
+
+function disallowedReason(ip) {
+  const family = net.isIP(ip)
+  if (family === 4) {
+    if (ip === '0.0.0.0') return '未指定地址'
+    if (ip === '255.255.255.255') return '广播地址'
+    if (ip.startsWith('169.254.')) return '链路本地/云元数据地址'
+    const first = Number(ip.split('.')[0])
+    if (first >= 224) return '组播或保留地址'
+    return null
+  }
+  if (family === 6) {
+    const norm = ip.toLowerCase()
+    if (norm === '::') return '未指定地址'
+    if (norm.startsWith('ff')) return '组播地址'
+    if (norm === 'fe80::' || norm.startsWith('fe80:')) return '链路本地地址'
+    return null
+  }
+  return '不是有效 IP 地址'
+}
+
+function isPublicIp(ip) {
+  const family = net.isIP(ip)
+  if (family === 4) {
+    const [a, b] = ip.split('.').map(Number)
+    if (a === 0 || a === 10 || a === 127) return false
+    if (a === 172 && b >= 16 && b <= 31) return false
+    if (a === 192 && b === 168) return false
+    if (a === 169 && b === 254) return false
+    if (a === 100 && b >= 64 && b <= 127) return false
+    return true
+  }
+  if (family === 6) {
+    const norm = ip.toLowerCase()
+    if (norm === '::1' || norm.startsWith('fc') || norm.startsWith('fd') || norm.startsWith('fe80')) return false
+    return true
+  }
+  return true
+}
+
+function normalizeAssetPorts(input) {
+  const raw = input === undefined ? ASSET_DEFAULT_PORTS : input
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error('ports 需要是非空数组，例如 [80, 443]')
+  }
+  const ports = [...new Set(raw.map((value) => Number(value)))]
+  for (const port of ports) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`端口无效：${port}`)
+  }
+  if (ports.length > ASSET_MAX_PORTS) {
+    throw new Error(`单个目标的端口数量超限（最多 ${ASSET_MAX_PORTS} 个）：${ports.length}`)
+  }
+  return ports.sort((a, b) => a - b)
+}
+
+/** 校验授权范围清单并展开目标（纯计算，不发起任何网络请求）。skipTimeCheck 仅用于只读的资产清单导出。 */
+function parseScopeData(data, now = new Date(), options = {}) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('授权范围文件必须是 JSON 对象')
+  }
+  const text = (key) => String(data[key] ?? '').trim()
+  const scope = text('scope') || '未命名授权范围'
+  const authorizedBy = text('authorizedBy')
+  const authorizationRef = text('authorizationRef')
+  if (!authorizedBy) throw new Error('授权范围缺少 authorizedBy（授权人/授权部门）')
+  if (!authorizationRef) throw new Error('授权范围缺少 authorizationRef（授权编号/工单号）')
+  const validFrom = text('validFrom')
+  const validUntil = text('validUntil')
+  for (const [label, value] of [
+    ['validFrom', validFrom],
+    ['validUntil', validUntil],
+  ]) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(`${value}T00:00:00`))) {
+      throw new Error(`授权范围 ${label} 需要 YYYY-MM-DD 格式`)
+    }
+  }
+  const fromMs = Date.parse(`${validFrom}T00:00:00`)
+  const untilMs = Date.parse(`${validUntil}T23:59:59.999`)
+  if (untilMs < fromMs) throw new Error('授权有效期无效：validUntil 早于 validFrom')
+  if (!options.skipTimeCheck && (now.getTime() < fromMs || now.getTime() > untilMs)) {
+    throw new Error(`当前时间不在授权有效期 ${validFrom} ~ ${validUntil} 内，拒绝执行`)
+  }
+  const allowPublicTargets = data.allowPublicTargets === true
+  const rawAssets = Array.isArray(data.assets) ? data.assets : []
+  if (rawAssets.length === 0) throw new Error('授权范围里的 assets 为空，没有可扫描目标')
+
+  const assets = []
+  const warnings = []
+  let publicCount = 0
+  let plannedHosts = 0
+  let plannedChecks = 0
+  for (const item of rawAssets) {
+    if (!item || typeof item !== 'object' || typeof item.target !== 'string' || !item.target.trim()) {
+      throw new Error('assets 中每一项都需要非空的 target 字段')
+    }
+    const target = item.target.trim()
+    const name = String(item.name ?? '').trim() || target
+    const ports = normalizeAssetPorts(item.ports)
+    const entries = []
+    if (target.includes('/')) {
+      if (net.isIP(target.split('/')[0]) !== 4) throw new Error(`仅支持 IPv4 CIDR：${target}`)
+      for (const ip of expandCidr(target)) entries.push({ address: ip, kind: 'ip' })
+    } else if (net.isIP(target) === 4 || net.isIP(target) === 6) {
+      entries.push({ address: target, kind: 'ip' })
+    } else if (/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(target) && target.includes('.')) {
+      entries.push({ address: '', kind: 'hostname' })
+    } else {
+      throw new Error(`无法识别的目标（需要 IP、IPv4 CIDR 或域名）：${target}`)
+    }
+    for (const entry of entries) {
+      if (entry.kind === 'ip') {
+        const blocked = disallowedReason(entry.address)
+        if (blocked) throw new Error(`禁止扫描 ${entry.address}（${blocked}）`)
+        if (isPublicIp(entry.address)) {
+          publicCount += 1
+          if (!allowPublicTargets) {
+            throw new Error(
+              `目标 ${entry.address} 属于公网地址；如已获授权，请在授权范围中设置 "allowPublicTargets": true`,
+            )
+          }
+        }
+      }
+      plannedHosts += 1
+      plannedChecks += ports.length
+      assets.push({ name, target, address: entry.address, kind: entry.kind, ports })
+    }
+  }
+  if (plannedHosts > ASSET_MAX_HOSTS) {
+    throw new Error(`计划扫描目标数量超限：${plannedHosts} 个，单次最多 ${ASSET_MAX_HOSTS} 个`)
+  }
+  if (plannedChecks > ASSET_MAX_CHECKS) {
+    throw new Error(`计划连接次数超限：${plannedChecks} 次，单次最多 ${ASSET_MAX_CHECKS} 次`)
+  }
+  if (publicCount > 0) {
+    warnings.push(`包含 ${publicCount} 个公网地址目标（已由 allowPublicTargets=true 放行），请确认授权范围覆盖它们`)
+  }
+  return {
+    scope,
+    authorizedBy,
+    authorizationRef,
+    validFrom,
+    validUntil,
+    allowPublicTargets,
+    assets,
+    warnings,
+    plannedHosts,
+    plannedChecks,
+  }
+}
+
+function tcpConnect(host, port, timeoutMs) {
+  return new Promise((resolvePromise) => {
+    const socket = net.connect({ host, port })
+    let settled = false
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      resolvePromise({ ok })
+    }
+    socket.setTimeout(timeoutMs)
+    socket.once('connect', () => finish(true))
+    socket.once('timeout', () => finish(false))
+    socket.once('error', () => finish(false))
+  })
+}
+
+function cleanBanner(text) {
+  const line = String(text ?? '')
+    .split(/\r?\n/)
+    .map((item) => item.replace(/[^\x20-\x7e]/g, '').trim())
+    .find((item) => item.length > 0)
+  return line ? line.slice(0, 120) : ''
+}
+
+function parseHttpHead(buffer) {
+  const text = buffer.toString('utf8')
+  if (!/^HTTP\/\d(\.\d)?\s/.test(text)) return null
+  const head = text.split(/\r?\n\r?\n/)[0]
+  const lines = head.split(/\r?\n/)
+  const statusMatch = /^HTTP\/\d(\.\d)?\s+(\d{3})\s*(.*)$/.exec(lines[0])
+  const headers = {}
+  for (const line of lines.slice(1)) {
+    const idx = line.indexOf(':')
+    if (idx > 0) headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim()
+  }
+  return {
+    status: statusMatch ? Number(statusMatch[2]) : 0,
+    server: headers.server ?? '',
+    poweredBy: headers['x-powered-by'] ?? '',
+    headers: {
+      hsts: headers['strict-transport-security'] ?? '',
+      csp: headers['content-security-policy'] ?? '',
+      cspReportOnly: headers['content-security-policy-report-only'] ?? '',
+      xFrameOptions: headers['x-frame-options'] ?? '',
+      xContentTypeOptions: headers['x-content-type-options'] ?? '',
+      referrerPolicy: headers['referrer-policy'] ?? '',
+      permissionsPolicy: headers['permissions-policy'] ?? '',
+      apiVersion: headers['api-version'] ?? '',
+      elasticProduct: headers['x-elastic-product'] ?? '',
+    },
+  }
+}
+
+/** 建立一个连接并发送 HEAD /，取回 TLS 证书、HTTP 响应头，非 HTTP 服务则取首行横幅。sni 为域名目标的原始主机名。 */
+function httpFingerprint(host, port, useTls, sni = '') {
+  return new Promise((resolvePromise) => {
+    let settled = false
+    let connected = false
+    let tlsInfo = null
+    const chunks = []
+    const socket = useTls
+      ? tls.connect({
+          host,
+          port,
+          servername: sni && net.isIP(sni) !== 4 && net.isIP(sni) !== 6 ? sni : undefined,
+          rejectUnauthorized: false,
+          minVersion: 'TLSv1',
+        })
+      : net.connect({ host, port })
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      resolvePromise(value)
+    }
+    const buildResult = () => {
+      const buffer = Buffer.concat(chunks)
+      const http = parseHttpHead(buffer)
+      return { tls: tlsInfo, http, banner: http ? '' : cleanBanner(buffer.toString('utf8')) }
+    }
+    socket.setTimeout(ASSET_HTTP_TIMEOUT_MS)
+    socket.once(useTls ? 'secureConnect' : 'connect', () => {
+      connected = true
+      if (useTls) {
+        let tlsProtocol = ''
+        let tlsCipher = ''
+        try {
+          tlsProtocol = socket.getProtocol?.() || ''
+          const cipher = socket.getCipher?.()
+          tlsCipher = cipher?.standardName || cipher?.name || ''
+        } catch {
+          // 取不到协商参数时留空
+        }
+        const cert = socket.getPeerCertificate?.()
+        if (cert && typeof cert === 'object' && cert.valid_to) {
+          const validToMs = Date.parse(cert.valid_to)
+          if (Number.isFinite(validToMs)) {
+            tlsInfo = {
+              subject: String(cert.subject?.CN || cert.subject?.O || ''),
+              issuer: String(cert.issuer?.CN || cert.issuer?.O || ''),
+              validTo: new Date(validToMs).toISOString().slice(0, 10),
+              daysLeft: Math.floor((validToMs - Date.now()) / 86400000),
+              protocol: tlsProtocol,
+              cipher: tlsCipher,
+            }
+          }
+        }
+        if (!tlsInfo) {
+          tlsInfo = { subject: '', issuer: '', validTo: '', daysLeft: 0, protocol: tlsProtocol, cipher: tlsCipher }
+        }
+      }
+      const hostName = sni || host
+      const hostHeader = net.isIP(hostName) === 6 ? `[${hostName}]` : hostName
+      const portPart = port === 80 || port === 443 ? '' : `:${port}`
+      socket.write(
+        `HEAD / HTTP/1.1\r\nHost: ${hostHeader}${portPart}\r\nUser-Agent: dsh-vuln-hunter-asset-inventory/0.7\r\nAccept: */*\r\nConnection: close\r\n\r\n`,
+      )
+    })
+    socket.on('data', (chunk) => {
+      chunks.push(chunk)
+      if (Buffer.concat(chunks).length >= 4096) finish(buildResult())
+    })
+    socket.once('timeout', () => finish(connected ? buildResult() : null))
+    socket.once('error', () => finish(connected ? buildResult() : null))
+    socket.once('close', () => {
+      if (connected) finish(buildResult())
+    })
+  })
+}
+
+async function probePort(host, port, sni = '') {
+  const tcp = await tcpConnect(host, port, ASSET_TIMEOUT_MS)
+  if (!tcp.ok) return { open: false }
+  const preferTls = TLS_PORTS.has(port)
+  let finger = null
+  if (preferTls) finger = await httpFingerprint(host, port, true, sni)
+  if (!finger) finger = await httpFingerprint(host, port, false, sni)
+  if (!preferTls && finger && !finger.http && !finger.banner) {
+    const tlsTry = await httpFingerprint(host, port, true, sni)
+    if (tlsTry && tlsTry.tls) finger = tlsTry
+  }
+  const tlsInfo = finger?.tls ?? null
+  const http = finger?.http ?? null
+  const banner = finger?.banner ?? ''
+  const serverText = http
+    ? [
+        http.server,
+        http.poweredBy ? `X-Powered-By: ${http.poweredBy}` : '',
+        http.headers?.apiVersion ? `Api-Version: ${http.headers.apiVersion}` : '',
+        http.headers?.elasticProduct ? `X-Elastic-Product: ${http.headers.elasticProduct}` : '',
+      ]
+        .filter(Boolean)
+        .join(' / ')
+    : ''
+  return {
+    open: true,
+    entry: {
+      port,
+      protocol: tlsInfo ? 'https' : http ? 'http' : banner ? 'banner' : 'tcp',
+      httpStatus: http ? http.status : 0,
+      httpServer: serverText,
+      tlsSubject: tlsInfo ? tlsInfo.subject : '',
+      tlsIssuer: tlsInfo ? tlsInfo.issuer : '',
+      tlsValidTo: tlsInfo ? tlsInfo.validTo : '',
+      tlsDaysLeft: tlsInfo ? tlsInfo.daysLeft : 0,
+      tlsProtocol: tlsInfo ? tlsInfo.protocol || '' : '',
+      tlsCipher: tlsInfo ? tlsInfo.cipher || '' : '',
+      missingSecurityHeaders: computeMissingSecurityHeaders(http, Boolean(tlsInfo)),
+      banner: banner.slice(0, 120),
+    },
+  }
+}
+
+function computeMissingSecurityHeaders(http, isHttps) {
+  if (!http) return []
+  const headers = http.headers || {}
+  const missing = []
+  const csp = String(headers.csp || '').trim()
+  if (!csp) missing.push('Content-Security-Policy')
+  if (isHttps && !String(headers.hsts || '').trim()) missing.push('Strict-Transport-Security')
+  if (!String(headers.xFrameOptions || '').trim() && !/frame-ancestors/i.test(csp)) missing.push('X-Frame-Options')
+  if (!String(headers.xContentTypeOptions || '').trim()) missing.push('X-Content-Type-Options')
+  if (!String(headers.referrerPolicy || '').trim()) missing.push('Referrer-Policy')
+  if (!String(headers.permissionsPolicy || '').trim()) missing.push('Permissions-Policy')
+  return missing
+}
+
+// ---------- 资产巡检历史快照、对比与指纹核对 ----------
+
+const ASSET_HISTORY_DIR = '.vuln-hunter-history'
+const ASSET_HISTORY_LIMIT = 30
+const ASSET_MAX_FINGERPRINT_CHECKS = 20
+
+// 只映射能确定对应 OSV 生态包的服务指纹，宁缺毋滥；映射不到的产品明确列为“未纳入核对”
+const FINGERPRINT_RULES = [
+  { re: /Jetty\(([0-9][0-9A-Za-z._-]*)\)/i, product: 'Eclipse Jetty', ecosystem: 'Maven', package: 'org.eclipse.jetty:jetty-server' },
+  { re: /gunicorn\/([0-9][0-9A-Za-z._-]*)/i, product: 'Gunicorn', ecosystem: 'PyPI', package: 'gunicorn' },
+  { re: /Werkzeug\/([0-9][0-9A-Za-z._-]*)/i, product: 'Werkzeug', ecosystem: 'PyPI', package: 'werkzeug' },
+  { re: /TwistedWeb\/([0-9][0-9A-Za-z._-]*)/i, product: 'Twisted Web', ecosystem: 'PyPI', package: 'Twisted' },
+  { re: /CherryPy\/([0-9][0-9A-Za-z._-]*)/i, product: 'CherryPy', ecosystem: 'PyPI', package: 'CherryPy' },
+  { re: /waitress\/([0-9][0-9A-Za-z._-]*)/i, product: 'Waitress', ecosystem: 'PyPI', package: 'waitress' },
+  { re: /TornadoServer\/([0-9][0-9A-Za-z._-]*)/i, product: 'Tornado', ecosystem: 'PyPI', package: 'tornado' },
+  { re: /\baiohttp\/([0-9][0-9A-Za-z._-]*)/i, product: 'aiohttp', ecosystem: 'PyPI', package: 'aiohttp' },
+  { re: /\buvicorn\/([0-9][0-9A-Za-z._-]*)/i, product: 'Uvicorn', ecosystem: 'PyPI', package: 'uvicorn' },
+  { re: /\bdaphne\/([0-9][0-9A-Za-z._-]*)/i, product: 'Daphne', ecosystem: 'PyPI', package: 'daphne' },
+  { re: /\bmod_wsgi\/([0-9][0-9A-Za-z._-]*)/i, product: 'mod_wsgi', ecosystem: 'PyPI', package: 'mod_wsgi' },
+  { re: /\bmeinheld\/([0-9][0-9A-Za-z._-]*)/i, product: 'Meinheld', ecosystem: 'PyPI', package: 'meinheld' },
+  { re: /\bUndertow\/([0-9][0-9A-Za-z._-]*)/i, product: 'Undertow', ecosystem: 'Maven', package: 'io.undertow:undertow-core' },
+  { re: /\bWEBrick\/([0-9][0-9A-Za-z._-]*)/i, product: 'WEBrick', ecosystem: 'RubyGems', package: 'webrick' },
+  { re: /Passenger(?:\([^)]{0,8}\))?[\s/]*([0-9][0-9A-Za-z._-]*)/i, product: 'Phusion Passenger', ecosystem: 'RubyGems', package: 'passenger' },
+  { re: /\bCowboy\/([0-9][0-9A-Za-z._-]*)/i, product: 'Cowboy', ecosystem: 'Hex', package: 'cowboy' },
+]
+
+// 常见但 OSV 不覆盖（或响应头不带版本、无法核对）的产品：明确提示“未纳入核对”，而不是静默忽略
+const FINGERPRINT_UNMAPPED_RULES = [
+  { re: /nginx\/([0-9][0-9A-Za-z._-]*)/i, product: 'nginx' },
+  { re: /openresty\/([0-9][0-9A-Za-z._-]*)/i, product: 'OpenResty' },
+  { re: /Apache\/([0-9][0-9A-Za-z._-]*)/i, product: 'Apache HTTP Server' },
+  { re: /Microsoft-IIS\/([0-9][0-9A-Za-z._-]*)/i, product: 'Microsoft IIS' },
+  { re: /PHP\/([0-9][0-9A-Za-z._-]*)/i, product: 'PHP' },
+  { re: /OpenSSH[_-]([0-9][0-9A-Za-z._-]*)/i, product: 'OpenSSH' },
+  { re: /Apache-Coyote\b/i, product: 'Apache Tomcat (Apache-Coyote 为协议标识，响应头不含 Tomcat 版本)' },
+  { re: /\bKestrel\b/i, product: 'ASP.NET Core Kestrel（响应头不含版本）' },
+  { re: /X-Powered-By:\s*Express\b/i, product: 'Express（响应头不含版本）' },
+  { re: /\bCaddy\b/i, product: 'Caddy（响应头不含版本）' },
+  { re: /\bHypercorn\b/i, product: 'Hypercorn（响应头不含版本）' },
+  { re: /\buvicorn\b/i, product: 'Uvicorn（响应头不含版本）' },
+  { re: /\bpuma\b/i, product: 'Puma（响应头不含版本）' },
+]
+
+const PORT_DIFF_FIELDS = [
+  ['protocol', '协议'],
+  ['httpStatus', 'HTTP 状态'],
+  ['httpServer', '服务指纹'],
+  ['tlsSubject', '证书主题'],
+  ['tlsIssuer', '证书签发者'],
+  ['tlsValidTo', '证书到期'],
+  ['banner', '服务横幅'],
+]
+
+function parseMappedFingerprint(entry) {
+  for (const rule of FINGERPRINT_RULES) {
+    for (const text of [entry?.httpServer, entry?.banner]) {
+      if (!text) continue
+      const match = rule.re.exec(String(text))
+      if (match) {
+        return {
+          product: rule.product,
+          ecosystem: rule.ecosystem,
+          package: rule.package,
+          version: match[1].replace(/[._-]+$/, ''),
+        }
+      }
+    }
+  }
+  return null
+}
+
+function parseUnmappedFingerprint(entry) {
+  for (const rule of FINGERPRINT_UNMAPPED_RULES) {
+    for (const text of [entry?.httpServer, entry?.banner]) {
+      if (!text) continue
+      const match = rule.re.exec(String(text))
+      if (match) {
+        const version = match[1] ? String(match[1]).replace(/[._-]+$/, '') : ''
+        return version ? `${rule.product} ${version}` : rule.product
+      }
+    }
+  }
+  return ''
+}
+
+/** 把扫描结果展开为 address|port 索引，便于对比与导出。 */
+function flattenOpenPorts(results) {
+  const map = new Map()
+  for (const item of Array.isArray(results) ? results : []) {
+    for (const port of Array.isArray(item?.ports) ? item.ports : []) {
+      map.set(`${item.address}|${port.port}`, {
+        name: String(item.name ?? item.address ?? ''),
+        target: String(item.target ?? item.address ?? ''),
+        address: String(item.address ?? ''),
+        port: Number(port.port),
+        protocol: String(port.protocol ?? ''),
+        httpStatus: Number(port.httpStatus) || 0,
+        httpServer: String(port.httpServer ?? ''),
+        tlsSubject: String(port.tlsSubject ?? ''),
+        tlsValidTo: String(port.tlsValidTo ?? ''),
+        banner: String(port.banner ?? ''),
+      })
+    }
+  }
+  return map
+}
+
+function emptyAssetDiff() {
+  return { baseline: false, previousAt: '', added: [], removed: [], changed: [], unchanged: 0 }
+}
+
+/** 对比上一次快照与本次扫描结果：新增端口、关闭端口、指纹/状态变化。 */
+function diffAssetSnapshots(previous, currentResults) {
+  const prevMap = flattenOpenPorts(previous?.results)
+  const curMap = flattenOpenPorts(currentResults)
+  const added = []
+  const removed = []
+  const changed = []
+  let unchanged = 0
+  for (const [key, entry] of curMap) {
+    const before = prevMap.get(key)
+    if (!before) {
+      added.push(entry)
+      continue
+    }
+    const changes = []
+    for (const [field, label] of PORT_DIFF_FIELDS) {
+      const oldValue = String(before[field] ?? '')
+      const newValue = String(entry[field] ?? '')
+      if (oldValue !== newValue) changes.push(`${label}：${oldValue || '（无）'} → ${newValue || '（无）'}`)
+    }
+    if (changes.length > 0) changed.push({ name: entry.name, address: entry.address, port: entry.port, changes })
+    else unchanged += 1
+  }
+  for (const [key, entry] of prevMap) {
+    if (!curMap.has(key)) removed.push(entry)
+  }
+  const byPort = (a, b) => a.address.localeCompare(b.address) || a.port - b.port
+  added.sort(byPort)
+  removed.sort(byPort)
+  changed.sort(byPort)
+  return { baseline: false, previousAt: String(previous?.finishedAt ?? ''), added, removed, changed, unchanged }
+}
+
+function assetHistoryFile(scopePath) {
+  const base =
+    basename(scopePath)
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .slice(0, 40) || 'scope'
+  const digest = createHash('sha256').update(resolve(scopePath)).digest('hex').slice(0, 10)
+  return join(dirname(scopePath), ASSET_HISTORY_DIR, `${base}-${digest}.json`)
+}
+
+async function readAssetHistory(file) {
+  try {
+    const data = JSON.parse(await readFile(file, 'utf8'))
+    if (Array.isArray(data?.snapshots)) {
+      return data.snapshots.filter(
+        (item) => item && typeof item.finishedAt === 'string' && Array.isArray(item.results),
+      )
+    }
+  } catch {
+    // 尚无历史文件或内容损坏：按无历史处理
+  }
+  return []
+}
+
+async function appendAssetHistory(file, snapshot) {
+  const list = await readAssetHistory(file)
+  list.push(snapshot)
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(
+    file,
+    JSON.stringify({ version: 1, snapshots: list.slice(-ASSET_HISTORY_LIMIT) }, null, 2),
+    'utf8',
+  )
+  return list.length
+}
+
+/** 识别服务指纹并对能映射到 OSV 生态包的条目查询漏洞（含 EPSS/KEV 富化）。 */
+async function checkAssetFingerprints(results, outerSignal) {
+  const checks = []
+  const unmapped = []
+  const cache = new Map()
+  for (const item of results) {
+    for (const port of item.ports) {
+      const mapped = parseMappedFingerprint(port)
+      if (mapped) {
+        if (checks.length >= ASSET_MAX_FINGERPRINT_CHECKS) {
+          unmapped.push(
+            `${item.name}（${item.address}:${port.port}）${mapped.product} ${mapped.version}：超出单次核对上限（${ASSET_MAX_FINGERPRINT_CHECKS}），未查询`,
+          )
+          continue
+        }
+        let vulns = []
+        let error = ''
+        try {
+          const key = `${mapped.ecosystem}:${mapped.package}@${mapped.version}`
+          if (!cache.has(key)) {
+            cache.set(key, queryOsvVulns(mapped.ecosystem, mapped.package, mapped.version, outerSignal))
+          }
+          vulns = (await cache.get(key)).map((vuln) => ({
+            ...vuln,
+            aliases: [...vuln.aliases],
+            cves: [...vuln.cves],
+            fixed: [...vuln.fixed],
+          }))
+        } catch (err) {
+          error = err?.message ?? String(err)
+        }
+        const sorted = sortVulns(vulns)
+        const severity =
+          sorted.length === 0
+            ? 'NONE'
+            : sorted.reduce(
+                (top, vuln) => ((SEVERITY_RANK[vuln.severity] ?? 0) > (SEVERITY_RANK[top] ?? 0) ? vuln.severity : top),
+                'UNKNOWN',
+              )
+        const top = topEpss(sorted)
+        checks.push({
+          name: item.name,
+          address: item.address,
+          port: port.port,
+          product: mapped.product,
+          ecosystem: mapped.ecosystem,
+          package: mapped.package,
+          version: mapped.version,
+          severity,
+          vulnCount: sorted.length,
+          kevCount: sorted.filter((vuln) => vuln.inKev).length,
+          maxEpss: top >= 0 ? top.toFixed(3) : '',
+          vulns: sorted,
+          error,
+        })
+        continue
+      }
+      const label = parseUnmappedFingerprint(port)
+      if (label) unmapped.push(`${item.name}（${item.address}:${port.port}）${label}：OSV 未覆盖该产品或响应头不含可映射版本，未查询`)
+    }
+  }
+  const allVulns = checks.flatMap((check) => check.vulns)
+  if (allVulns.length > 0) {
+    try {
+      await enrichVulns(allVulns, outerSignal)
+    } catch {
+      // EPSS/KEV 富化失败不阻断主流程
+    }
+    for (const check of checks) {
+      check.kevCount = check.vulns.filter((vuln) => vuln.inKev).length
+      const top = topEpss(check.vulns)
+      check.maxEpss = top >= 0 ? top.toFixed(3) : ''
+    }
+  }
+  return { checks, unmapped }
+}
+
+function describePortRef(item) {
+  const extra = [item.protocol || 'tcp']
+  if (item.httpStatus > 0) extra.push(`HTTP ${item.httpStatus}`)
+  if (item.httpServer) extra.push(`Server=${item.httpServer}`)
+  if (item.tlsSubject) extra.push(`TLS 证书 ${item.tlsSubject}（到期 ${item.tlsValidTo}）`)
+  if (item.banner) extra.push(`横幅 ${item.banner}`)
+  return `${item.name}（${item.address}）:${item.port}（${extra.join('，')}）`
+}
+
+function describeDiff(diff) {
+  if (!diff) return ''
+  if (diff.baseline) return '首次巡检，已建立基线快照。'
+  if (!diff.previousAt) return ''
+  const parts = []
+  if (diff.added.length > 0) {
+    parts.push(`新增开放端口 ${diff.added.length} 个（${diff.added.map(describePortRef).join('；')}）`)
+  }
+  if (diff.removed.length > 0) {
+    parts.push(
+      `关闭端口 ${diff.removed.length} 个（${diff.removed
+        .map((item) => `${item.name}（${item.address}）:${item.port}`)
+        .join('；')}）`,
+    )
+  }
+  if (diff.changed.length > 0) {
+    parts.push(
+      `指纹或状态变化 ${diff.changed.length} 个（${diff.changed
+        .map((item) => `${item.name}（${item.address}）:${item.port}：${item.changes.join('，')}`)
+        .join('；')}）`,
+    )
+  }
+  if (parts.length === 0) return `与上次巡检（${diff.previousAt}）相比无变化（${diff.unchanged} 个开放端口）。`
+  return `与上次巡检（${diff.previousAt}）相比：${parts.join('；')}；其余 ${diff.unchanged} 个未变。`
+}
+
+function summarizeFingerprintChecks(checks, unmapped) {
+  const parts = checks.map((check) => {
+    const where = `${check.name}（${check.address}:${check.port}）`
+    if (check.error) {
+      return `${where}${check.product} ${check.version}（${check.ecosystem} ${check.package}）：OSV 查询失败（${cleanText(check.error, 80)}）`
+    }
+    if (check.vulnCount === 0) {
+      return `${where}${check.product} ${check.version}（${check.ecosystem} ${check.package}）：OSV 未查到公开已知漏洞`
+    }
+    const top = check.vulns
+      .slice(0, 3)
+      .map((vuln) => `${vuln.id}（${vulnTag(vuln)}）`)
+      .join('；')
+    return (
+      `${where}${check.product} ${check.version}（${check.ecosystem} ${check.package}）：命中 ${check.vulnCount} 条，最高 ${check.severity}` +
+      (check.kevCount > 0 ? `，KEV 已利用 ${check.kevCount} 条` : '') +
+      (check.maxEpss ? `，最高 EPSS ${check.maxEpss}` : '') +
+      `；前 ${Math.min(3, check.vulnCount)} 条：${top}`
+    )
+  })
+  const head =
+    parts.length > 0
+      ? `服务指纹 OSV 核对：${parts.join('；')}。`
+      : '服务指纹 OSV 核对：未识别到可映射到 OSV 生态包的服务指纹。'
+  const tail =
+    (unmapped.length > 0 ? `未纳入核对：${unmapped.join('；')}。` : '') +
+    '指纹版本来自响应头/横幅，可能被改写、缺失或与底层组件不一致，命中结果需人工确认；未命中不等于安全。'
+  return head + tail
+}
+
+// ---------- 配置与暴露面风险识别、生命周期（EOL）核对 ----------
+
+const EOL_API_BASE = 'https://endoflife.date/api'
+const EOL_TIMEOUT_MS = 10000
+const EOL_TTL_MS = 24 * 60 * 60 * 1000
+const EOL_SOON_DAYS = 90
+const ASSET_MAX_EOL_CHECKS = 30
+
+// 能确定对应 endoflife.date 产品的指纹（仅限响应头/横幅里带版本号的产品）
+const EOL_RULES = [
+  { re: /nginx\/([0-9][0-9A-Za-z._-]*)/i, product: 'nginx', slug: 'nginx' },
+  { re: /Apache\/([0-9][0-9A-Za-z._-]*)/i, product: 'Apache HTTP Server', slug: 'apache-http-server' },
+  { re: /PHP\/([0-9][0-9A-Za-z._-]*)/i, product: 'PHP', slug: 'php' },
+  { re: /OpenSSL\/([0-9][0-9A-Za-z._-]*)/i, product: 'OpenSSL', slug: 'openssl' },
+  { re: /\bDocker\/([0-9][0-9A-Za-z._-]*)/i, product: 'Docker Engine', slug: 'docker-engine' },
+  { re: /\bTomcat\/([0-9][0-9A-Za-z._-]*)/i, product: 'Apache Tomcat', slug: 'tomcat' },
+]
+
+// 常见但 endoflife.date 未收录的产品：明确说明未判断，而不是静默跳过
+const EOL_UNSUPPORTED_RULES = [
+  { re: /OpenSSH[_-]([0-9][0-9A-Za-z._-]*)/i, product: 'OpenSSH' },
+  { re: /openresty\/([0-9][0-9A-Za-z._-]*)/i, product: 'OpenResty' },
+  { re: /Microsoft-IIS\/([0-9][0-9A-Za-z._-]*)/i, product: 'Microsoft IIS' },
+]
+
+const eolCycleCache = new Map()
+
+/** 拉取并缓存 endoflife.date 的产品周期列表（内存 + 临时目录，24h）。 */
+async function loadEolCycles(slug, outerSignal) {
+  const now = Date.now()
+  const cached = eolCycleCache.get(slug)
+  if (cached && now - cached.fetchedAt < EOL_TTL_MS) return cached.cycles
+  const cachePath = join(tmpdir(), `dsh-plugin-vuln-hunter-eol-${slug}.json`)
+  let stale = null
+  try {
+    const parsed = JSON.parse(await readFile(cachePath, 'utf8'))
+    if (Array.isArray(parsed?.cycles) && typeof parsed?.fetchedAt === 'number') {
+      if (now - parsed.fetchedAt < EOL_TTL_MS) {
+        eolCycleCache.set(slug, { cycles: parsed.cycles, fetchedAt: parsed.fetchedAt })
+        return parsed.cycles
+      }
+      stale = parsed.cycles
+    }
+  } catch {
+    // 无本地缓存，继续在线获取
+  }
+  try {
+    const timeout = AbortSignal.timeout(EOL_TIMEOUT_MS)
+    const signal = outerSignal ? AbortSignal.any([outerSignal, timeout]) : timeout
+    const response = await fetch(`${EOL_API_BASE}/${slug}.json`, { signal })
+    if (!response.ok) throw new Error(`endoflife.date 返回 HTTP ${response.status}`)
+    const data = await response.json()
+    const cycles = (Array.isArray(data) ? data : [])
+      .filter((item) => item && typeof item.cycle === 'string' && item.cycle.trim())
+      .map((item) => ({
+        cycle: String(item.cycle),
+        releaseDate: String(item.releaseDate ?? ''),
+        eol: item.eol === false ? '' : item.eol === true ? 'eol' : String(item.eol ?? ''),
+        latest: String(item.latest ?? ''),
+        latestReleaseDate: String(item.latestReleaseDate ?? ''),
+        lts: item.lts === true,
+      }))
+    if (cycles.length === 0) throw new Error('endoflife.date 周期数据为空')
+    eolCycleCache.set(slug, { cycles, fetchedAt: now })
+    writeFile(cachePath, JSON.stringify({ fetchedAt: now, cycles }), 'utf8').catch(() => {})
+    return cycles
+  } catch (error) {
+    if (stale) {
+      // 过期缓存只做短期兜底：10 分钟后再尝试在线刷新，避免长时间停留在旧数据上
+      eolCycleCache.set(slug, { cycles: stale, fetchedAt: now - EOL_TTL_MS + 10 * 60 * 1000 })
+      return stale
+    }
+    throw error
+  }
+}
+
+function parseVersionParts(version) {
+  const match = /^(\d+(?:\.\d+)*)(.*)$/.exec(String(version ?? '').trim())
+  if (!match) return null
+  return {
+    nums: match[1].split('.').map((part) => Number(part)),
+    suffix: match[2].toLowerCase(),
+  }
+}
+
+/** 在周期列表中按“最长数字前缀”匹配版本（1.18.0 → 1.18；1.1.1k → 1.1.1；24.0.7 → 24.0）。 */
+function matchEolCycle(cycles, version) {
+  const parsed = parseVersionParts(version)
+  if (!parsed) return null
+  for (let n = parsed.nums.length; n >= 1; n -= 1) {
+    const candidate = parsed.nums.slice(0, n).join('.')
+    const hit = cycles.find((item) => item.cycle === candidate)
+    if (hit) return hit
+  }
+  return null
+}
+
+function compareVersions(a, b) {
+  const left = parseVersionParts(a)
+  const right = parseVersionParts(b)
+  if (!left || !right) return 0
+  const length = Math.max(left.nums.length, right.nums.length)
+  for (let i = 0; i < length; i += 1) {
+    const x = left.nums[i] ?? 0
+    const y = right.nums[i] ?? 0
+    if (x !== y) return x < y ? -1 : 1
+  }
+  if (left.suffix === right.suffix) return 0
+  return left.suffix < right.suffix ? -1 : 1
+}
+
+function eolStatusLabel(status) {
+  if (status === 'eol') return '已停止维护（EOL）'
+  if (status === 'eol-soon') return `即将停止维护（${EOL_SOON_DAYS} 天内）`
+  if (status === 'supported') return '仍在支持期'
+  if (status === 'unknown') return '未匹配到版本周期'
+  return '查询失败'
+}
+
+/** 识别端口指纹中的产品版本并核对 endoflife.date 生命周期。单次最多核对 30 个指纹。 */
+async function checkAssetEol(results, outerSignal) {
+  const checks = []
+  const unsupported = []
+  const unsupportedSeen = new Set()
+  const cache = new Map()
+  const todayStr = new Date().toISOString().slice(0, 10)
+  for (const item of results) {
+    for (const port of item.ports) {
+      const matchedList = []
+      for (const rule of EOL_RULES) {
+        let version = ''
+        for (const text of [port.httpServer, port.banner]) {
+          if (!text) continue
+          const hit = rule.re.exec(String(text))
+          if (hit) {
+            version = hit[1].replace(/[._-]+$/, '')
+            break
+          }
+        }
+        if (version) matchedList.push({ rule, version })
+      }
+      for (const { rule, version } of matchedList) {
+        if (checks.length >= ASSET_MAX_EOL_CHECKS) {
+          const note = `${item.name}（${item.address}:${port.port}）${rule.product} ${version}：超出单次生命周期核对上限（${ASSET_MAX_EOL_CHECKS}），未查询`
+          if (!unsupportedSeen.has(note)) {
+            unsupportedSeen.add(note)
+            unsupported.push(note)
+          }
+          continue
+        }
+        let cycles = null
+        let error = ''
+        try {
+          if (!cache.has(rule.slug)) cache.set(rule.slug, loadEolCycles(rule.slug, outerSignal))
+          cycles = await cache.get(rule.slug)
+        } catch (err) {
+          error = err?.message ?? String(err)
+        }
+        const baseCheck = {
+          name: item.name,
+          address: item.address,
+          port: port.port,
+          product: rule.product,
+          slug: rule.slug,
+          version,
+          cycle: '',
+          status: 'error',
+          eolDate: '',
+          latest: '',
+          latestReleaseDate: '',
+          outdated: false,
+          error,
+        }
+        if (!cycles) {
+          checks.push(baseCheck)
+          continue
+        }
+        const cycle = matchEolCycle(cycles, version)
+        if (!cycle) {
+          checks.push({ ...baseCheck, status: 'unknown', error: '' })
+          continue
+        }
+        let status = 'supported'
+        let eolDate = ''
+        if (cycle.eol === 'eol') {
+          status = 'eol'
+        } else if (cycle.eol) {
+          eolDate = cycle.eol
+          if (/^\d{4}-\d{2}-\d{2}$/.test(eolDate)) {
+            if (eolDate <= todayStr) status = 'eol'
+            else {
+              const daysLeft = Math.round(
+                (Date.parse(`${eolDate}T00:00:00Z`) - Date.parse(`${todayStr}T00:00:00Z`)) / 86400000,
+              )
+              if (daysLeft <= EOL_SOON_DAYS) status = 'eol-soon'
+            }
+          }
+        }
+        const outdated = Boolean(cycle.latest && compareVersions(version, cycle.latest) < 0)
+        checks.push({
+          ...baseCheck,
+          cycle: cycle.cycle,
+          status,
+          eolDate,
+          latest: cycle.latest,
+          latestReleaseDate: cycle.latestReleaseDate,
+          outdated,
+          error: '',
+        })
+      }
+      if (matchedList.length > 0) continue
+      for (const rule of EOL_UNSUPPORTED_RULES) {
+        let product = ''
+        let version = ''
+        for (const text of [port.httpServer, port.banner]) {
+          if (!text) continue
+          const hit = rule.re.exec(String(text))
+          if (hit) {
+            product = rule.product
+            version = hit[1].replace(/[._-]+$/, '')
+            break
+          }
+        }
+        if (!product) continue
+        const note = `${item.name}（${item.address}:${port.port}）${product} ${version}：endoflife.date 未收录该产品，未判断生命周期（请以发行版/厂商的安全支持周期为准）`
+        if (!unsupportedSeen.has(note)) {
+          unsupportedSeen.add(note)
+          unsupported.push(note)
+        }
+        break
+      }
+    }
+  }
+  return { checks, unsupported }
+}
+
+const RISK_LEVEL_RANK = { high: 3, medium: 2, low: 1, info: 0 }
+const RISK_LEVEL_LABEL = { high: '高', medium: '中', low: '低', info: '提示' }
+const RISK_CATEGORY_LABEL = {
+  tls: 'TLS 配置',
+  cert: '证书',
+  headers: '安全响应头',
+  service: '服务暴露',
+  port: '敏感端口',
+  eol: '生命周期',
+}
+const WEAK_TLS_PROTOCOLS = new Set(['SSLv2', 'SSLv3', 'TLSv1', 'TLSv1.1'])
+const WEAK_CIPHER_RE = /(RC4|3DES|(^|[-_])DES([-_]|$)|DES40|EXPORT|NULL|(^|[-_])MD5([-_]|$)|ANON|ADH|AECDH)/i
+
+// 常见敏感/高危服务默认端口（仅用于提示；是否为该服务仍以响应头/横幅为准）
+const SENSITIVE_SERVICE_PORTS = {
+  1433: 'SQL Server',
+  1521: 'Oracle 数据库',
+  2181: 'ZooKeeper',
+  2375: 'Docker Remote API（明文）',
+  2376: 'Docker Remote API（TLS）',
+  2379: 'etcd',
+  3306: 'MySQL',
+  3389: 'RDP 远程桌面',
+  5432: 'PostgreSQL',
+  5601: 'Kibana',
+  5900: 'VNC 远程桌面',
+  5984: 'CouchDB',
+  6379: 'Redis',
+  9200: 'Elasticsearch',
+  10250: 'kubelet API',
+  11211: 'Memcached',
+  15672: 'RabbitMQ 管理界面',
+  27017: 'MongoDB',
+  27018: 'MongoDB',
+}
+
+function isWeakCipherSuite(cipher) {
+  return WEAK_CIPHER_RE.test(String(cipher || ''))
+}
+
+/** 仅根据 HTTP 响应头/横幅判断是否为常见的高危暴露服务；不发送任何认证或业务命令。 */
+function detectExposedService(entry) {
+  const http = String(entry.httpServer || '')
+  const banner = String(entry.banner || '')
+  const port = Number(entry.port)
+  const plain = entry.protocol !== 'https'
+  if (/X-Elastic-Product:\s*Elasticsearch/i.test(http) || /\bElasticsearch\b/i.test(http)) {
+    return {
+      service: 'Elasticsearch',
+      level: plain ? 'high' : 'medium',
+      detail:
+        '检测到 Elasticsearch 响应头（未做任何认证探测）。未授权访问可能导致索引数据泄露或被写入，建议启用认证、绑定内网并通过防火墙限制来源。',
+    }
+  }
+  if (/\bDocker\/\d/i.test(http) || /Api-Version:\s*\d/i.test(http)) {
+    return {
+      service: 'Docker Remote API',
+      level: plain ? 'high' : 'medium',
+      detail: plain
+        ? '检测到 Docker Remote API 响应头（未做任何认证尝试）。明文 Docker API 暴露可被直接用于管理容器与宿主机目录，建议仅监听本机/内网、启用 TLS 双向认证或通过防火墙限制来源。'
+        : '检测到 Docker Remote API 响应头（TLS）。请确认已启用客户端证书双向认证，并限制来源网络。',
+    }
+  }
+  if (/^-ERR\b|^-NOAUTH\b|^-DENIED\b|^-WRONGPASS\b|unknown command 'HEAD'/i.test(banner)) {
+    return {
+      service: 'Redis（或兼容服务）',
+      level: 'high',
+      detail:
+        '收到 Redis 风格错误横幅（未发送任何业务命令）。未设置认证的 Redis 暴露可被读取/篡改数据，建议开启 requirepass/ACL、绑定内网并限制来源。',
+    }
+  }
+  if (/MongoDB|native driver port|wire protocol/i.test(banner)) {
+    return {
+      service: 'MongoDB',
+      level: 'high',
+      detail:
+        '收到 MongoDB 原生端口的 HTTP 提示横幅（未发送任何数据库命令）。未启用认证的 MongoDB 暴露会导致数据泄露，建议启用认证、绑定内网并限制来源。',
+    }
+  }
+  if (port === 11211 && /^(ERROR|CLIENT_ERROR|SERVER_ERROR)/.test(banner)) {
+    return {
+      service: 'Memcached',
+      level: 'high',
+      detail:
+        '收到 Memcached 错误响应（未发送任何缓存命令）。Memcached 无认证机制，暴露可能导致缓存数据泄露或被投毒，建议绑定内网并限制来源。',
+    }
+  }
+  return null
+}
+
+/** 汇总单个开放端口的配置与暴露面风险。 */
+function collectPortRisks(item, port) {
+  const risks = []
+  const base = { name: item.name, address: item.address, port: port.port }
+  const add = (category, level, title, detail) => risks.push({ ...base, category, level, title, detail })
+  if (port.tlsProtocol && WEAK_TLS_PROTOCOLS.has(port.tlsProtocol)) {
+    add(
+      'tls',
+      'high',
+      `TLS 协议版本过旧（${port.tlsProtocol}）`,
+      `本次握手协商出的 TLS 协议为 ${port.tlsProtocol}，属于已被淘汰的协议版本，建议禁用 TLS 1.0/1.1，仅保留 TLS 1.2 及以上。`,
+    )
+  }
+  if (port.tlsCipher && isWeakCipherSuite(port.tlsCipher)) {
+    add(
+      'tls',
+      'medium',
+      `TLS 弱加密套件（${port.tlsCipher}）`,
+      `本次握手协商出的加密套件为 ${port.tlsCipher}，属于弱套件，建议在服务器配置中禁用 RC4/3DES/DES/EXPORT/NULL/MD5 等套件。`,
+    )
+  }
+  if (port.tlsValidTo) {
+    if (port.tlsDaysLeft < 0) {
+      add(
+        'cert',
+        'high',
+        '证书已过期',
+        `证书已于 ${port.tlsValidTo} 过期（${Math.abs(port.tlsDaysLeft)} 天前），请尽快续期或更换证书。`,
+      )
+    } else if (port.tlsDaysLeft <= 30) {
+      add('cert', 'medium', `证书即将到期（剩余 ${port.tlsDaysLeft} 天）`, `证书将于 ${port.tlsValidTo} 到期，建议提前安排续期。`)
+    }
+    if (port.tlsSubject && port.tlsIssuer && port.tlsSubject === port.tlsIssuer) {
+      add(
+        'cert',
+        'low',
+        '证书疑似自签名',
+        `证书主题与签发者相同（${port.tlsSubject}），客户端可能无法信任；对外服务建议使用受信任 CA 签发的证书。`,
+      )
+    }
+  }
+  if (Array.isArray(port.missingSecurityHeaders) && port.missingSecurityHeaders.length > 0) {
+    const missing = port.missingSecurityHeaders
+    const important =
+      missing.includes('Content-Security-Policy') || missing.includes('Strict-Transport-Security')
+    add(
+      'headers',
+      important ? 'medium' : 'low',
+      `缺少安全响应头（${missing.length} 项）`,
+      `响应未设置：${missing.join('、')}。可通过反向代理或应用配置补齐；纯 API/静态资源服务影响较小，请结合实际评估。`,
+    )
+  }
+  const exposed = detectExposedService(port)
+  if (exposed) {
+    add('service', exposed.level, `疑似 ${exposed.service} 暴露`, exposed.detail)
+  } else if (SENSITIVE_SERVICE_PORTS[port.port]) {
+    add(
+      'port',
+      'info',
+      `敏感端口开放（常用作 ${SENSITIVE_SERVICE_PORTS[port.port]}）`,
+      `端口 ${port.port} 是 ${SENSITIVE_SERVICE_PORTS[port.port]} 的常用端口，本次未能从响应头/横幅确认服务，请人工核实该端口用途与访问控制。`,
+    )
+  }
+  return risks
+}
+
+function eolRisks(eolChecks) {
+  const risks = []
+  for (const check of eolChecks) {
+    if (!check || check.error) continue
+    const base = { name: check.name, address: check.address, port: check.port, category: 'eol' }
+    if (check.status === 'eol') {
+      risks.push({
+        ...base,
+        level: 'medium',
+        title: `${check.product} ${check.version} 已停止维护（EOL）`,
+        detail: `${check.product} ${check.version}（周期 ${check.cycle}）已于 ${check.eolDate || '较早时间'} 停止维护，不再获得安全更新，建议升级到受支持的版本${
+          check.latest ? `（该周期最新为 ${check.latest}）` : ''
+        }。`,
+      })
+    } else if (check.status === 'eol-soon') {
+      risks.push({
+        ...base,
+        level: 'low',
+        title: `${check.product} ${check.version} 即将停止维护`,
+        detail: `${check.product} ${check.version}（周期 ${check.cycle}）将于 ${check.eolDate} 停止维护，请提前规划升级。`,
+      })
+    }
+    if (check.status !== 'unknown' && check.outdated && check.latest) {
+      risks.push({
+        ...base,
+        level: 'info',
+        title: `${check.product} ${check.version} 低于周期最新版本 ${check.latest}`,
+        detail: `当前版本 ${check.version}，周期 ${check.cycle} 最新为 ${check.latest}${
+          check.latestReleaseDate ? `（${check.latestReleaseDate}）` : ''
+        }，建议升级到该周期最新补丁版本。`,
+      })
+    }
+  }
+  return risks
+}
+
+function sortRisks(risks) {
+  return [...risks].sort(
+    (a, b) =>
+      (RISK_LEVEL_RANK[b.level] ?? 0) - (RISK_LEVEL_RANK[a.level] ?? 0) ||
+      String(a.address).localeCompare(String(b.address)) ||
+      Number(a.port) - Number(b.port) ||
+      String(a.category).localeCompare(String(b.category)) ||
+      String(a.title).localeCompare(String(b.title)),
+  )
+}
+
+function summarizeRisks(risks) {
+  const list = Array.isArray(risks) ? risks : []
+  if (list.length === 0) return '配置与暴露面风险：未发现明显问题。'
+  const counts = { high: 0, medium: 0, low: 0, info: 0 }
+  for (const risk of list) counts[risk.level] = (counts[risk.level] ?? 0) + 1
+  const parts = []
+  for (const level of ['high', 'medium', 'low']) {
+    if (counts[level] > 0) parts.push(`${RISK_LEVEL_LABEL[level]}风险 ${counts[level]} 项`)
+  }
+  if (counts.info > 0) parts.push(`提示 ${counts.info} 项`)
+  const top = list
+    .filter((risk) => risk.level === 'high' || risk.level === 'medium')
+    .slice(0, 5)
+    .map((risk) => `${risk.title}（${risk.address}:${risk.port}）`)
+    .join('；')
+  return `配置与暴露面风险：共 ${list.length} 项（${parts.join('、')}）${top ? `，优先关注：${top}` : ''}。`
+}
+
+function summarizeEol(eolChecks, eolUnsupported) {
+  const checks = Array.isArray(eolChecks) ? eolChecks : []
+  const unsupported = Array.isArray(eolUnsupported) ? eolUnsupported : []
+  if (checks.length === 0 && unsupported.length === 0) return ''
+  // 摘要优先展示已停止/即将停止/查询失败项，最多列 6 条，避免多端口时正文过长
+  const rankOf = (check) =>
+    check.status === 'eol' ? 0 : check.status === 'eol-soon' ? 1 : check.error ? 2 : check.status === 'unknown' ? 3 : 4
+  const ordered = [...checks].sort((a, b) => rankOf(a) - rankOf(b))
+  const shown = ordered.slice(0, 6)
+  const parts = shown.map((check) => {
+    const where = `${check.name}（${check.address}:${check.port}）`
+    if (check.error) return `${where}${check.product} ${check.version}：生命周期查询失败（${cleanText(check.error, 60)}）`
+    if (check.status === 'unknown') return `${where}${check.product} ${check.version}：未匹配到 endoflife.date 版本周期`
+    const label =
+      check.status === 'eol'
+        ? `已停止维护${check.eolDate ? `（${check.eolDate}）` : ''}`
+        : check.status === 'eol-soon'
+          ? `即将停止维护（${check.eolDate}）`
+          : `仍在支持期${check.eolDate ? `（至 ${check.eolDate}）` : ''}`
+    return `${where}${check.product} ${check.version}（周期 ${check.cycle}）：${label}${
+      check.outdated && check.latest ? `，低于周期最新版 ${check.latest}` : ''
+    }`
+  })
+  const more = ordered.length > shown.length ? `…等 ${ordered.length} 项（完整列表见报告或 JSON 结果）` : ''
+  const head = parts.length > 0 ? `生命周期（EOL）核对：${parts.join('；')}${more ? `；${more}` : ''}。` : ''
+  const tail =
+    unsupported.length > 0
+      ? `未纳入 EOL 核对：${unsupported.slice(0, 4).join('；')}${unsupported.length > 4 ? ` 等 ${unsupported.length} 项` : ''}。`
+      : ''
+  return head + tail
+}
+
+function describePortEntry(entry) {
+  const parts = [`${entry.port} 端口（${entry.protocol}）`]
+  if (entry.httpStatus > 0) parts.push(`HTTP ${entry.httpStatus}`)
+  if (entry.httpServer) parts.push(`Server=${entry.httpServer}`)
+  if (entry.tlsSubject) parts.push(`TLS 证书 ${entry.tlsSubject}（到期 ${entry.tlsValidTo}，剩 ${entry.tlsDaysLeft} 天）`)
+  if (entry.httpStatus === 0 && entry.banner) parts.push(`横幅 ${entry.banner}`)
+  return parts.join('，')
+}
+
+function buildAssetMarkdown(result) {
+  const lines = []
+  lines.push('# 授权资产扫描报告', '')
+  lines.push(`- 授权范围：${result.scope}`)
+  lines.push(`- 授权人/授权部门：${result.authorizedBy}`)
+  lines.push(`- 授权编号：${result.authorizationRef}`)
+  lines.push(`- 授权有效期：${result.validFrom} ~ ${result.validUntil}`)
+  lines.push(`- 扫描时间：${result.startedAt} ~ ${result.finishedAt}`)
+  lines.push(
+    `- 扫描规模：${result.plannedHosts} 个目标，计划 ${result.plannedChecks} 次连接，实际执行 ${result.executedChecks} 次`,
+  )
+  if (result.historyPath) lines.push(`- 巡检历史快照：\`${result.historyPath}\``)
+  lines.push('')
+  lines.push('## 开放端口总览', '')
+  if (result.results.every((item) => item.ports.length === 0)) {
+    lines.push('未发现开放端口。', '')
+  } else {
+    lines.push('| 目标 | 地址 | 检查端口数 | 开放端口 |')
+    lines.push('| --- | --- | --- | --- |')
+    for (const item of result.results) {
+      lines.push(
+        `| ${mdCell(item.name, 40)} | \`${item.address}\` | ${item.checkedPorts} | ${
+          item.ports.map((port) => port.port).join(', ') || '—'
+        } |`,
+      )
+    }
+    lines.push('')
+    lines.push('## 端口与服务指纹', '')
+    lines.push('| 目标 | 地址 | 端口 | 协议 | HTTP 状态 | Server / X-Powered-By | TLS 协议 / 套件 | TLS 证书主题 | 证书到期（剩余天数） | 缺失安全响应头 | 服务横幅 |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+    for (const item of result.results) {
+      for (const port of item.ports) {
+        const tlsSummary = [port.tlsProtocol, port.tlsCipher].filter(Boolean).join(' / ')
+        const missingHeaders =
+          Array.isArray(port.missingSecurityHeaders) && port.missingSecurityHeaders.length > 0
+            ? port.missingSecurityHeaders.join('、')
+            : port.httpStatus > 0
+              ? '无'
+              : '—'
+        lines.push(
+          `| ${mdCell(item.name, 40)} | \`${item.address}\` | ${port.port} | ${port.protocol} | ${
+            port.httpStatus || '—'
+          } | ${mdCell(port.httpServer || '—', 60)} | ${mdCell(tlsSummary || '—', 60)} | ${mdCell(
+            port.tlsSubject || '—',
+            60,
+          )} | ${port.tlsValidTo ? `${port.tlsValidTo}（${port.tlsDaysLeft} 天）` : '—'} | ${mdCell(
+            missingHeaders,
+            80,
+          )} | ${mdCell(port.banner || '—', 60)} |`,
+        )
+      }
+    }
+    lines.push('')
+  }
+  lines.push('## 与上次巡检对比', '')
+  if (result.diff?.baseline) {
+    lines.push('首次巡检，已建立基线快照，无历史结果可对比。', '')
+  } else if (result.diff?.previousAt) {
+    lines.push(`上次巡检时间：${result.diff.previousAt}`, '')
+    if (
+      result.diff.added.length === 0 &&
+      result.diff.removed.length === 0 &&
+      result.diff.changed.length === 0
+    ) {
+      lines.push(`与上次相比无变化（${result.diff.unchanged} 个开放端口）。`, '')
+    } else {
+      if (result.diff.added.length > 0) {
+        lines.push('### 新增开放端口', '')
+        lines.push('| 目标 | 地址 | 端口 | 协议 | HTTP 状态 | 服务指纹 |')
+        lines.push('| --- | --- | --- | --- | --- | --- |')
+        for (const item of result.diff.added) {
+          lines.push(
+            `| ${mdCell(item.name, 40)} | \`${item.address}\` | ${item.port} | ${item.protocol} | ${
+              item.httpStatus || '—'
+            } | ${mdCell(item.httpServer || item.banner || '—', 60)} |`,
+          )
+        }
+        lines.push('')
+      }
+      if (result.diff.removed.length > 0) {
+        lines.push('### 已关闭的端口', '')
+        for (const item of result.diff.removed) {
+          lines.push(
+            `- ${item.name}（\`${item.address}:${item.port}\`，上次为 ${item.protocol}${
+              item.httpStatus ? `，HTTP ${item.httpStatus}` : ''
+            }）`,
+          )
+        }
+        lines.push('')
+      }
+      if (result.diff.changed.length > 0) {
+        lines.push('### 指纹或状态变化', '')
+        for (const item of result.diff.changed) {
+          lines.push(`- ${item.name}（\`${item.address}:${item.port}\`）：${mdCell(item.changes.join('；'), 200)}`)
+        }
+        lines.push('')
+      }
+      lines.push(`其余 ${result.diff.unchanged} 个开放端口无变化。`, '')
+    }
+  } else {
+    lines.push('未启用历史快照，本次未做对比。', '')
+  }
+  lines.push('## 配置与暴露面风险', '')
+  const risks = Array.isArray(result.risks) ? result.risks : []
+  if (risks.length === 0) {
+    lines.push('未发现明显的配置与暴露面风险。', '')
+  } else {
+    lines.push('| 级别 | 目标 | 地址:端口 | 类别 | 标题 | 说明与建议 |')
+    lines.push('| --- | --- | --- | --- | --- | --- |')
+    for (const risk of risks) {
+      lines.push(
+        `| ${RISK_LEVEL_LABEL[risk.level] ?? risk.level} | ${mdCell(risk.name, 40)} | \`${risk.address}:${risk.port}\` | ${
+          RISK_CATEGORY_LABEL[risk.category] ?? risk.category
+        } | ${mdCell(risk.title, 80)} | ${mdCell(risk.detail, 220)} |`,
+      )
+    }
+    lines.push('')
+  }
+  lines.push('## 生命周期（EOL）核对', '')
+  const eolList = Array.isArray(result.eolChecks) ? result.eolChecks : []
+  if (eolList.length === 0) {
+    lines.push('未识别到可核对生命周期的产品指纹。', '')
+  } else {
+    lines.push('| 目标 | 地址:端口 | 产品 | 版本 | 周期 | 状态 | EOL 日期 | 周期最新版本 | 说明 |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+    for (const check of eolList) {
+      const note = check.error
+        ? `查询失败：${check.error}`
+        : check.status === 'unknown'
+          ? '未匹配到 endoflife.date 版本周期'
+          : check.outdated && check.latest
+            ? `低于周期最新版 ${check.latest}${check.latestReleaseDate ? `（${check.latestReleaseDate}）` : ''}`
+            : '—'
+      lines.push(
+        `| ${mdCell(check.name, 40)} | \`${check.address}:${check.port}\` | ${mdCell(check.product, 40)} | ${
+          check.version
+        } | ${check.cycle || '—'} | ${mdCell(eolStatusLabel(check.status), 30)} | ${check.eolDate || '—'} | ${
+          check.latest || '—'
+        } | ${mdCell(note, 120)} |`,
+      )
+    }
+    lines.push('')
+  }
+  const eolUnsupported = Array.isArray(result.eolUnsupported) ? result.eolUnsupported : []
+  if (eolUnsupported.length > 0) {
+    lines.push('未纳入 EOL 核对的产品：', '')
+    for (const item of eolUnsupported) lines.push(`- ${mdCell(item, 180)}`)
+    lines.push('')
+  }
+  lines.push('## 服务指纹 OSV 核对', '')
+  if (result.fingerprintChecks.length === 0) {
+    lines.push('未识别到可映射到 OSV 生态包的服务指纹。', '')
+  } else {
+    lines.push('| 目标 | 地址:端口 | 识别产品 | 匹配包 | 版本 | 漏洞数 | 最高严重度 | KEV | 最高 EPSS |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+    for (const check of result.fingerprintChecks) {
+      lines.push(
+        `| ${mdCell(check.name, 40)} | \`${check.address}:${check.port}\` | ${mdCell(check.product, 40)} | ${
+          check.ecosystem
+        } \`${check.package}\` | ${check.version} | ${check.error ? '查询失败' : check.vulnCount} | ${
+          check.error ? '—' : check.severity
+        } | ${check.kevCount} | ${check.maxEpss || '—'} |`,
+      )
+    }
+    lines.push('')
+    for (const check of result.fingerprintChecks) {
+      const where = `${check.product} ${check.version}（\`${check.address}:${check.port}\`）`
+      if (check.error) {
+        lines.push(`- ${where}：OSV 查询失败（${mdCell(check.error, 100)}）`)
+        continue
+      }
+      if (check.vulnCount === 0) {
+        lines.push(`- ${where}：OSV 未查到公开已知漏洞。`)
+        continue
+      }
+      lines.push(`- ${where} 命中 ${check.vulnCount} 条（最高 ${check.severity}）：`)
+      for (const vuln of check.vulns.slice(0, 10)) {
+        lines.push(
+          `  - ${vuln.id}：${vuln.severity}${vuln.cves.length > 0 ? `，${vuln.cves.join('/')}` : ''}${
+            vuln.inKev ? '，KEV 已利用' : ''
+          }${vuln.epss ? `，EPSS ${vuln.epss}` : ''}${
+            vuln.fixed.length > 0 ? `，修复版本 ${vuln.fixed.join('/')}` : ''
+          }；${mdCell(vuln.summary, 120)}`,
+        )
+      }
+      if (check.vulnCount > 10) lines.push(`  - 其余 ${check.vulnCount - 10} 条见 JSON 结果`)
+    }
+    lines.push('')
+  }
+  if (result.fingerprintUnmapped.length > 0) {
+    lines.push('未纳入 OSV 核对的指纹：', '')
+    for (const item of result.fingerprintUnmapped) lines.push(`- ${mdCell(item, 160)}`)
+    lines.push('')
+  }
+  if (result.skipped.length > 0) {
+    lines.push('## 跳过的目标', '')
+    for (const item of result.skipped) lines.push(`- ${mdCell(item, 160)}`)
+    lines.push('')
+  }
+  if (result.warnings.length > 0) {
+    lines.push('## 注意事项', '')
+    for (const item of result.warnings) lines.push(`- ${mdCell(item, 160)}`)
+    lines.push('')
+  }
+  lines.push('## 说明与边界', '')
+  lines.push('- 本报告仅包含授权范围内的 TCP 连通性、TLS 证书与 HTTP HEAD 响应头等非侵入式指纹信息。')
+  lines.push('- 未进行漏洞验证或利用、未发送攻击载荷、未尝试登录或绕过认证、未做目录爆破或压力测试。')
+  lines.push('- 开放端口不等于存在漏洞；扫描结果仅代表扫描时间点的状态，请结合资产变更与授权范围一并归档。')
+  lines.push('- 历史快照保存在授权清单同目录的 `.vuln-hunter-history/` 下，仅用于同一份授权清单的巡检对比，最多保留 30 次。')
+  lines.push('- 指纹版本来自 HTTP Server、X-Powered-By 或服务横幅，可能被改写、缺失或与底层组件不一致；OSV 以开源包生态为单位，只核对映射表中的产品；命中不等于可被利用，未命中不等于安全。')
+  lines.push('- 配置与暴露面风险基于本次协商到的 TLS 参数、证书信息、HTTP 响应头与横幅自动判断，属于启发式提示，可能受反向代理、自定义配置或认证网关影响，请结合人工核实。')
+  lines.push('- 生命周期（EOL）数据来自公开接口 endoflife.date，仅覆盖其收录的产品；发行版回移补丁、厂商扩展支持等情况需以实际支持策略为准，EOL 判断不等于存在可直接利用漏洞。')
+  lines.push('')
+  return lines.join('\n')
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function htmlSeverityClass(severity) {
+  const text = String(severity || '').toUpperCase()
+  if (text === 'CRITICAL' || text === 'HIGH') return 'bad'
+  if (text === 'MODERATE') return 'warn'
+  if (text === 'LOW') return 'ok'
+  return ''
+}
+
+function formatLocalTime(value) {
+  const ms = Date.parse(String(value ?? ''))
+  if (!Number.isFinite(ms)) return String(value ?? '')
+  const date = new Date(ms)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+/** 把一次授权扫描结果渲染成单文件、可离线打开的 HTML 巡检卡片（无外部资源、支持深色模式与打印）。 */
+function buildAssetHtml(result) {
+  const esc = escapeHtml
+  const checks = Array.isArray(result.fingerprintChecks) ? result.fingerprintChecks : []
+  const unmapped = Array.isArray(result.fingerprintUnmapped) ? result.fingerprintUnmapped : []
+  const diff = result.diff || {}
+  const added = Array.isArray(diff.added) ? diff.added : []
+  const removed = Array.isArray(diff.removed) ? diff.removed : []
+  const changed = Array.isArray(diff.changed) ? diff.changed : []
+  const vulnTotal = checks.reduce((sum, check) => sum + (Number(check.vulnCount) || 0), 0)
+  const kevTotal = checks.reduce((sum, check) => sum + (Number(check.kevCount) || 0), 0)
+  const hitChecks = checks.filter((check) => Number(check.vulnCount) > 0).length
+  const openAssets = result.results.filter((item) => item.ports.length > 0)
+  const risks = Array.isArray(result.risks) ? result.risks : []
+  const eolChecks = Array.isArray(result.eolChecks) ? result.eolChecks : []
+  const eolUnsupported = Array.isArray(result.eolUnsupported) ? result.eolUnsupported : []
+  const highRiskCount = risks.filter((risk) => risk.level === 'high').length
+  const midRiskCount = risks.filter((risk) => risk.level === 'medium').length
+  const eolIssueCount = eolChecks.filter((check) => check.status === 'eol' || check.status === 'eol-soon').length
+
+  const out = []
+  out.push('<!DOCTYPE html>')
+  out.push('<html lang="zh-CN">')
+  out.push('<head>')
+  out.push('<meta charset="utf-8">')
+  out.push('<meta name="viewport" content="width=device-width, initial-scale=1">')
+  out.push('<meta name="color-scheme" content="light dark">')
+  out.push(`<title>授权资产巡检卡片 — ${esc(result.scope)}</title>`)
+  out.push('<style>')
+  out.push(
+    ':root{color-scheme:light dark;--bg:#f4f5f7;--card:#ffffff;--ink:#1b1f24;--muted:#5b6470;--line:#d9dde3;--soft:#eef1f5;--ok:#177245;--ok-bg:#e5f4ea;--warn:#8a5200;--warn-bg:#fdf0d9;--bad:#b3261e;--bad-bg:#fbe6e4;--kev-ink:#ffffff;--kev-bg:#b3261e}',
+  )
+  out.push(
+    '@media (prefers-color-scheme:dark){:root{--bg:#12151a;--card:#1a1f26;--ink:#e8ecf1;--muted:#9aa6b4;--line:#2c3540;--soft:#232b34;--ok:#65d08d;--ok-bg:#16301f;--warn:#f0b357;--warn-bg:#33270f;--bad:#ff8a80;--bad-bg:#3a1a17;--kev-ink:#1a1f26;--kev-bg:#ff8a80}}',
+  )
+  out.push(
+    '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.55}',
+  )
+  out.push('.wrap{max-width:1040px;margin:0 auto;padding:28px 20px 44px}')
+  out.push('.kicker{font-size:12px;letter-spacing:.08em;color:var(--muted);margin:0}')
+  out.push('h1{font-size:24px;font-weight:650;margin:6px 0 12px;line-height:1.3;word-break:break-word}')
+  out.push('.sub{display:flex;flex-wrap:wrap;gap:6px 8px}')
+  out.push(
+    '.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);background:var(--card);font-size:12px;color:var(--ink);white-space:nowrap;font-weight:400}',
+  )
+  out.push('.badge.ok{color:var(--ok);background:var(--ok-bg);border-color:transparent}')
+  out.push('.badge.warn{color:var(--warn);background:var(--warn-bg);border-color:transparent}')
+  out.push('.badge.bad{color:var(--bad);background:var(--bad-bg);border-color:transparent}')
+  out.push('.badge.kev{color:var(--kev-ink);background:var(--kev-bg);border-color:transparent;font-weight:600}')
+  out.push('.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:18px 0 8px}')
+  out.push('.stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}')
+  out.push('.stat .num{font-size:26px;font-weight:650;line-height:1.2}')
+  out.push('.stat .num.ok{color:var(--ok)}.stat .num.warn{color:var(--warn)}.stat .num.bad{color:var(--bad)}')
+  out.push('.stat .label{font-size:12px;color:var(--muted);margin-top:2px}')
+  out.push('h2{font-size:16px;font-weight:650;margin:28px 0 10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}')
+  out.push('h2 .count{font-size:12px;font-weight:400;color:var(--muted)}')
+  out.push('.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:12px;break-inside:avoid}')
+  out.push('.asset-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-bottom:8px}')
+  out.push('.asset-name{font-size:15px;font-weight:600}')
+  out.push('.mono{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:12.5px}')
+  out.push('.addr{color:var(--muted)}')
+  out.push('.port{border-top:1px dashed var(--line);padding:11px 0 4px}')
+  out.push('.asset-head+.port{border-top:0;padding-top:4px}')
+  out.push('.port-line{display:flex;flex-wrap:wrap;gap:6px;align-items:center}')
+  out.push('.port-no{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-weight:650;font-size:14px}')
+  out.push('.port-meta{margin-top:5px;color:var(--muted);font-size:12.5px;display:flex;flex-wrap:wrap;gap:4px 16px}')
+  out.push('.port-meta b{font-weight:500;color:var(--ink);word-break:break-all}')
+  out.push('.empty{color:var(--muted);font-size:13px;margin:4px 0}')
+  out.push('.diff-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;font-size:13px}')
+  out.push('.diff-list li{padding:8px 10px;border-radius:10px;background:var(--soft);word-break:break-word}')
+  out.push('.diff-list li.added{border-left:3px solid var(--bad)}.diff-list li.removed{border-left:3px solid var(--ok)}.diff-list li.changed{border-left:3px solid var(--warn)}')
+  out.push('.diff-list b{font-weight:600}')
+  out.push('.fp-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}')
+  out.push('.fp-title{font-weight:600;font-size:14.5px}')
+  out.push('table.vulns{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:10px}')
+  out.push('table.vulns th{text-align:left;color:var(--muted);font-weight:500;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}')
+  out.push('table.vulns td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}')
+  out.push('table.vulns tr:last-child td{border-bottom:0}')
+  out.push('.summary{color:var(--muted)}')
+  out.push('.chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 0;padding:0;list-style:none}')
+  out.push('.chips li{background:var(--soft);border-radius:8px;padding:4px 9px;font-size:12px;color:var(--muted);word-break:break-word}')
+  out.push('.more{font-size:12px;color:var(--muted);margin:8px 0 0}')
+  out.push('.risk-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}')
+  out.push('.risk-list li{padding:9px 11px;border-radius:10px;background:var(--soft);border-left:3px solid var(--line);word-break:break-word}')
+  out.push('.risk-list li.high{border-left-color:var(--bad)}.risk-list li.medium{border-left-color:var(--warn)}.risk-list li.low{border-left-color:var(--muted)}')
+  out.push('.risk-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin-bottom:2px}')
+  out.push('.risk-head .fp-title{font-size:13.5px}')
+  out.push('.risk-detail{color:var(--muted);font-size:12.5px}')
+  out.push('footer{margin-top:30px;border-top:1px solid var(--line);padding-top:14px;color:var(--muted);font-size:12px}')
+  out.push('footer ul{margin:6px 0 0;padding-left:18px}footer li{margin:3px 0}')
+  out.push('@media print{body{background:#fff}.card,.stat{break-inside:avoid}.wrap{max-width:none;padding:0}}')
+  out.push('</style>')
+  out.push('</head>')
+  out.push('<body>')
+  out.push('<div class="wrap">')
+
+  out.push('<header>')
+  out.push('<p class="kicker">授权资产巡检卡片 · dsh-plugin-vuln-hunter</p>')
+  out.push(`<h1>${esc(result.scope)}</h1>`)
+  out.push('<div class="sub">')
+  out.push(`<span class="badge">授权编号 ${esc(result.authorizationRef)}</span>`)
+  out.push(`<span class="badge">授权人 ${esc(result.authorizedBy)}</span>`)
+  out.push(`<span class="badge">有效期 ${esc(result.validFrom)} ~ ${esc(result.validUntil)}</span>`)
+  out.push(`<span class="badge">扫描 ${esc(formatLocalTime(result.startedAt))} ~ ${esc(formatLocalTime(result.finishedAt))}</span>`)
+  out.push('</div>')
+  out.push('</header>')
+
+  const statCards = [
+    ['扫描目标', String(result.plannedHosts), ''],
+    ['实际连接', `${result.executedChecks} / ${result.plannedChecks}`, ''],
+    ['开放端口', String(result.openPorts), result.openPorts > 0 ? 'ok' : ''],
+    ['新增端口', String(added.length), added.length > 0 ? 'bad' : ''],
+    ['关闭端口', String(removed.length), ''],
+    ['指纹或状态变化', String(changed.length), changed.length > 0 ? 'warn' : ''],
+    ['指纹命中漏洞', String(vulnTotal), vulnTotal > 0 ? 'bad' : ''],
+    ['KEV 已利用', String(kevTotal), kevTotal > 0 ? 'bad' : ''],
+    ['暴露面风险（高/中）', `${highRiskCount} / ${midRiskCount}`, highRiskCount > 0 ? 'bad' : midRiskCount > 0 ? 'warn' : ''],
+    [
+      'EOL 风险',
+      String(eolIssueCount),
+      eolChecks.some((check) => check.status === 'eol') ? 'bad' : eolIssueCount > 0 ? 'warn' : '',
+    ],
+  ]
+  out.push('<section class="stats">')
+  for (const [label, num, cls] of statCards) {
+    out.push(`<div class="stat"><div class="num ${cls}">${esc(num)}</div><div class="label">${esc(label)}</div></div>`)
+  }
+  out.push('</section>')
+
+  out.push(`<h2>资产与服务指纹 <span class="count">${result.results.length} 个目标，${openAssets.length} 个有开放端口</span></h2>`)
+  if (openAssets.length === 0) {
+    out.push('<div class="card"><p class="empty">未发现开放端口。</p></div>')
+  }
+  for (const item of result.results) {
+    out.push('<article class="card">')
+    out.push('<div class="asset-head">')
+    out.push(`<span class="asset-name">${esc(item.name)}</span>`)
+    out.push(`<span class="mono addr">${esc(item.address)}${item.target && item.target !== item.address ? `（${esc(item.target)}）` : ''}</span>`)
+    out.push(`<span class="badge">检查 ${esc(item.checkedPorts)} 个端口</span>`)
+    out.push(`<span class="badge ${item.ports.length > 0 ? 'ok' : ''}">开放 ${item.ports.length}</span>`)
+    out.push('</div>')
+    if (item.ports.length === 0) {
+      out.push('<p class="empty">该目标未发现开放端口。</p>')
+    }
+    for (const port of item.ports) {
+      const certClass = port.tlsValidTo ? (port.tlsDaysLeft <= 0 ? 'bad' : port.tlsDaysLeft <= 30 ? 'warn' : 'ok') : ''
+      const httpClass = port.httpStatus >= 500 ? 'bad' : port.httpStatus >= 400 ? 'warn' : port.httpStatus > 0 ? 'ok' : ''
+      out.push('<div class="port">')
+      out.push('<div class="port-line">')
+      out.push(`<span class="port-no">:${esc(port.port)}</span>`)
+      out.push(`<span class="badge">${esc(port.protocol || 'tcp')}</span>`)
+      if (port.httpStatus > 0) out.push(`<span class="badge ${httpClass}">HTTP ${esc(port.httpStatus)}</span>`)
+      if (port.httpServer) out.push(`<span class="badge mono">${esc(port.httpServer)}</span>`)
+      if (port.tlsValidTo) out.push(`<span class="badge ${certClass}">证书剩余 ${esc(port.tlsDaysLeft)} 天</span>`)
+      out.push('</div>')
+      const meta = []
+      const tlsSummary = [port.tlsProtocol, port.tlsCipher].filter(Boolean).join(' / ')
+      if (tlsSummary) meta.push(`<span>TLS <b class="mono">${esc(tlsSummary)}</b></span>`)
+      if (port.tlsSubject) meta.push(`<span>证书主题 <b>${esc(port.tlsSubject)}</b></span>`)
+      if (port.tlsIssuer) meta.push(`<span>签发者 <b>${esc(port.tlsIssuer)}</b></span>`)
+      if (port.tlsValidTo) meta.push(`<span>到期 <b>${esc(port.tlsValidTo)}</b></span>`)
+      const missingHeaders = Array.isArray(port.missingSecurityHeaders) ? port.missingSecurityHeaders : []
+      if (missingHeaders.length > 0) meta.push(`<span>缺失安全响应头 <b>${esc(missingHeaders.join('、'))}</b></span>`)
+      if (port.banner) meta.push(`<span>横幅 <b class="mono">${esc(port.banner)}</b></span>`)
+      if (meta.length > 0) out.push(`<div class="port-meta">${meta.join('')}</div>`)
+      out.push('</div>')
+    }
+    out.push('</article>')
+  }
+
+  out.push('<h2>与上次巡检对比</h2>')
+  out.push('<div class="card">')
+  if (diff.baseline) {
+    out.push('<p class="empty">首次巡检，已建立基线快照，暂无历史结果可对比。</p>')
+  } else if (diff.previousAt) {
+    out.push(`<p class="empty">上次巡检时间：${esc(formatLocalTime(diff.previousAt))}（${esc(diff.previousAt)}）</p>`)
+    if (added.length === 0 && removed.length === 0 && changed.length === 0) {
+      out.push(`<p class="empty">与上次相比无变化，${esc(diff.unchanged)} 个开放端口状态未变。</p>`)
+    } else {
+      out.push('<ul class="diff-list">')
+      for (const item of added) {
+        out.push(
+          `<li class="added"><b>新增开放</b> ${esc(item.name)}（${esc(item.address)}）:${esc(item.port)} · ${esc(item.protocol || 'tcp')} ${
+            item.httpStatus ? `· HTTP ${esc(item.httpStatus)}` : ''
+          }${item.httpServer || item.banner ? ` · ${esc(item.httpServer || item.banner)}` : ''}</li>`,
+        )
+      }
+      for (const item of removed) {
+        out.push(
+          `<li class="removed"><b>已关闭</b> ${esc(item.name)}（${esc(item.address)}）:${esc(item.port)} · 上次为 ${esc(item.protocol || 'tcp')}${
+            item.httpStatus ? `，HTTP ${esc(item.httpStatus)}` : ''
+          }</li>`,
+        )
+      }
+      for (const item of changed) {
+        out.push(
+          `<li class="changed"><b>指纹或状态变化</b> ${esc(item.name)}（${esc(item.address)}）:${esc(item.port)} · ${esc(item.changes.join('；'))}</li>`,
+        )
+      }
+      out.push('</ul>')
+      if (diff.unchanged > 0) out.push(`<p class="more">其余 ${esc(diff.unchanged)} 个开放端口无变化。</p>`)
+    }
+  } else {
+    out.push('<p class="empty">未启用历史快照，本次未做对比。</p>')
+  }
+  out.push('</div>')
+
+  out.push(`<h2>配置与暴露面风险 <span class="count">共 ${risks.length} 项，高风险 ${highRiskCount} 项、中风险 ${midRiskCount} 项</span></h2>`)
+  if (risks.length === 0) {
+    out.push('<div class="card"><p class="empty">未发现明显的配置与暴露面风险。</p></div>')
+  } else {
+    out.push('<div class="card"><ul class="risk-list">')
+    for (const risk of risks) {
+      const level = ['high', 'medium', 'low', 'info'].includes(risk.level) ? risk.level : 'info'
+      const badgeClass = level === 'high' ? 'bad' : level === 'medium' ? 'warn' : ''
+      out.push(`<li class="${level}">`)
+      out.push('<div class="risk-head">')
+      out.push(`<span class="badge ${badgeClass}">${esc(RISK_LEVEL_LABEL[level] || level)}</span>`)
+      out.push(`<span class="badge">${esc(RISK_CATEGORY_LABEL[risk.category] || risk.category)}</span>`)
+      out.push(`<span class="fp-title">${esc(risk.title)}</span>`)
+      out.push(`<span class="mono addr">${esc(risk.name)} · ${esc(risk.address)}:${esc(risk.port)}</span>`)
+      out.push('</div>')
+      out.push(`<div class="risk-detail">${esc(risk.detail)}</div>`)
+      out.push('</li>')
+    }
+    out.push('</ul></div>')
+  }
+
+  out.push(`<h2>生命周期（EOL）核对 <span class="count">${eolChecks.length} 个产品指纹，${eolIssueCount} 个已停止或即将停止维护</span></h2>`)
+  if (eolChecks.length === 0 && eolUnsupported.length === 0) {
+    out.push('<div class="card"><p class="empty">未识别到可核对生命周期的产品指纹。</p></div>')
+  } else {
+    out.push('<div class="card">')
+    if (eolChecks.length === 0) {
+      out.push('<p class="empty">未识别到可核对生命周期的产品指纹。</p>')
+    } else {
+      out.push('<table class="vulns"><thead><tr><th>目标</th><th>地址:端口</th><th>产品</th><th>周期</th><th>状态</th><th>EOL 日期</th><th>周期最新</th><th>说明</th></tr></thead><tbody>')
+      for (const check of eolChecks) {
+        const statusClass =
+          check.status === 'eol' ? 'bad' : check.status === 'eol-soon' ? 'warn' : check.status === 'supported' ? 'ok' : ''
+        let note = '—'
+        if (check.error) note = `查询失败：${check.error}`
+        else if (check.status === 'unknown') note = '未匹配到 endoflife.date 版本周期'
+        else if (check.outdated && check.latest) note = `低于周期最新版 ${check.latest}`
+        out.push('<tr>')
+        out.push(`<td>${esc(check.name)}</td>`)
+        out.push(`<td class="mono">${esc(check.address)}:${esc(check.port)}</td>`)
+        out.push(`<td>${esc(check.product)} ${esc(check.version)}</td>`)
+        out.push(`<td class="mono">${esc(check.cycle || '—')}</td>`)
+        out.push(`<td><span class="badge ${statusClass}">${esc(eolStatusLabel(check.status))}</span></td>`)
+        out.push(`<td class="mono">${esc(check.eolDate || '—')}</td>`)
+        out.push(`<td class="mono">${esc(check.latest || '—')}</td>`)
+        out.push(`<td class="summary">${esc(note)}</td>`)
+        out.push('</tr>')
+      }
+      out.push('</tbody></table>')
+    }
+    if (eolUnsupported.length > 0) {
+      out.push('<div class="fp-title" style="margin-top:12px">未纳入 EOL 核对的产品</div><ul class="chips">')
+      for (const item of eolUnsupported) out.push(`<li>${esc(item)}</li>`)
+      out.push('</ul>')
+    }
+    out.push('</div>')
+  }
+
+  out.push(`<h2>服务指纹 OSV 核对 <span class="count">${checks.length} 个映射指纹，${hitChecks} 个命中漏洞</span></h2>`)
+  if (checks.length === 0) {
+    out.push('<div class="card"><p class="empty">未识别到可映射到 OSV 生态包的服务指纹。</p></div>')
+  }
+  for (const check of checks) {
+    out.push('<article class="card">')
+    out.push('<div class="fp-head">')
+    out.push(`<span class="fp-title">${esc(check.product)} ${esc(check.version)}</span>`)
+    out.push(`<span class="mono addr">${esc(check.ecosystem)} · ${esc(check.package)}</span>`)
+    out.push(`<span class="badge">${esc(check.name)} ${esc(check.address)}:${esc(check.port)}</span>`)
+    if (check.error) {
+      out.push('<span class="badge bad">OSV 查询失败</span>')
+    } else {
+      if (check.vulnCount > 0) {
+        out.push(`<span class="badge ${htmlSeverityClass(check.severity)}">最高 ${esc(check.severity)}</span>`)
+        out.push(`<span class="badge ${check.vulnCount > 0 ? 'bad' : ''}">漏洞 ${esc(check.vulnCount)}</span>`)
+      } else {
+        out.push('<span class="badge ok">未查到已知漏洞</span>')
+      }
+      if (check.kevCount > 0) out.push(`<span class="badge kev">KEV 已利用 ${esc(check.kevCount)}</span>`)
+      if (check.maxEpss) out.push(`<span class="badge">最高 EPSS ${esc(check.maxEpss)}</span>`)
+    }
+    out.push('</div>')
+    if (check.error) {
+      out.push(`<p class="empty">OSV 查询失败：${esc(cleanText(check.error, 200))}</p>`)
+    } else if (check.vulnCount === 0) {
+      out.push('<p class="empty">OSV 未查到公开已知漏洞。</p>')
+    } else {
+      out.push('<table class="vulns"><thead><tr><th>漏洞</th><th>严重度</th><th>CVE / 别名</th><th>KEV</th><th>EPSS</th><th>修复版本</th><th>摘要</th></tr></thead><tbody>')
+      for (const vuln of check.vulns.slice(0, 10)) {
+        const aliases = vuln.cves.length > 0 ? vuln.cves : vuln.aliases
+        out.push('<tr>')
+        out.push(`<td class="mono">${esc(vuln.id)}</td>`)
+        out.push(`<td><span class="badge ${htmlSeverityClass(vuln.severity)}">${esc(vuln.severity)}</span></td>`)
+        out.push(`<td class="mono">${esc(aliases.slice(0, 3).join(', ') || '—')}</td>`)
+        out.push(`<td>${vuln.inKev ? '<span class="badge kev">KEV 已利用</span>' : '—'}</td>`)
+        out.push(`<td>${vuln.epss ? esc(vuln.epss) : '—'}</td>`)
+        out.push(`<td class="mono">${esc(vuln.fixed.slice(0, 3).join(', ') || '—')}</td>`)
+        out.push(`<td class="summary">${esc(cleanText(vuln.summary, 140))}</td>`)
+        out.push('</tr>')
+      }
+      out.push('</tbody></table>')
+      if (check.vulnCount > 10) out.push(`<p class="more">其余 ${esc(check.vulnCount - 10)} 条见 JSON 结果。</p>`)
+    }
+    out.push('</article>')
+  }
+  if (unmapped.length > 0) {
+    out.push('<div class="card"><div class="fp-title">未纳入 OSV 核对的指纹</div><ul class="chips">')
+    for (const item of unmapped) out.push(`<li>${esc(item)}</li>`)
+    out.push('</ul></div>')
+  }
+  if (result.skipped.length > 0) {
+    out.push('<h2>跳过的目标</h2><div class="card"><ul class="chips">')
+    for (const item of result.skipped) out.push(`<li>${esc(item)}</li>`)
+    out.push('</ul></div>')
+  }
+  if (result.warnings.length > 0) {
+    out.push('<h2>注意事项</h2><div class="card"><ul class="chips">')
+    for (const item of result.warnings) out.push(`<li>${esc(item)}</li>`)
+    out.push('</ul></div>')
+  }
+
+  out.push('<footer>')
+  out.push(`<div>生成时间 ${esc(formatLocalTime(new Date().toISOString()))} · 授权编号 ${esc(result.authorizationRef)}</div>`)
+  out.push('<ul>')
+  out.push('<li>本卡片仅包含授权范围内的 TCP 连通性、TLS 证书与 HTTP HEAD 响应头等非侵入式指纹信息。</li>')
+  out.push('<li>未进行漏洞验证或利用、未发送攻击载荷、未尝试登录或绕过认证、未做目录爆破或压力测试。</li>')
+  out.push('<li>开放端口不等于存在漏洞；结果仅代表扫描时间点的状态，请结合资产变更与授权范围一并归档。</li>')
+  out.push('<li>指纹版本来自 HTTP Server、X-Powered-By 或服务横幅，可能被改写、缺失或与底层组件不一致；OSV 以开源包生态为单位，只核对映射表中的产品；命中不等于可被利用，未命中不等于安全。</li>')
+  out.push('<li>配置与暴露面风险基于本次协商到的 TLS 参数、证书信息、HTTP 响应头与横幅自动判断，属于启发式提示，可能受反向代理、自定义配置或认证网关影响，请结合人工核实。</li>')
+  out.push('<li>生命周期（EOL）数据来自公开接口 endoflife.date，仅覆盖其收录的产品；发行版回移补丁、厂商扩展支持等情况需以实际支持策略为准，EOL 判断不等于存在可直接利用漏洞。</li>')
+  out.push('<li>历史快照保存在授权清单同目录的 .vuln-hunter-history/ 下，仅用于同一份授权清单的巡检对比，最多保留 30 次。</li>')
+  out.push('</ul>')
+  out.push('</footer>')
+  out.push('</div>')
+  out.push('</body>')
+  out.push('</html>')
+  out.push('')
+  return out.join('\n')
+}
+
+const ASSET_PORT_REF_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string' },
+    target: { type: 'string' },
+    address: { type: 'string' },
+    port: { type: 'number' },
+    protocol: { type: 'string' },
+    httpStatus: { type: 'number' },
+    httpServer: { type: 'string' },
+    tlsSubject: { type: 'string' },
+    tlsValidTo: { type: 'string' },
+    banner: { type: 'string' },
+  },
+  required: ['name', 'target', 'address', 'port', 'protocol', 'httpStatus', 'httpServer', 'tlsSubject', 'tlsValidTo', 'banner'],
+}
+
+const ASSET_DIFF_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    baseline: { type: 'boolean' },
+    previousAt: { type: 'string' },
+    added: { type: 'array', items: ASSET_PORT_REF_SCHEMA },
+    removed: { type: 'array', items: ASSET_PORT_REF_SCHEMA },
+    changed: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          name: { type: 'string' },
+          address: { type: 'string' },
+          port: { type: 'number' },
+          changes: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['name', 'address', 'port', 'changes'],
+      },
+    },
+    unchanged: { type: 'number' },
+  },
+  required: ['baseline', 'previousAt', 'added', 'removed', 'changed', 'unchanged'],
+}
+
+const ASSET_FINGERPRINT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string' },
+    address: { type: 'string' },
+    port: { type: 'number' },
+    product: { type: 'string' },
+    ecosystem: { type: 'string' },
+    package: { type: 'string' },
+    version: { type: 'string' },
+    severity: { type: 'string' },
+    vulnCount: { type: 'number' },
+    kevCount: { type: 'number' },
+    maxEpss: { type: 'string' },
+    vulns: { type: 'array', items: VULN_SCHEMA },
+    error: { type: 'string' },
+  },
+  required: [
+    'name', 'address', 'port', 'product', 'ecosystem', 'package', 'version',
+    'severity', 'vulnCount', 'kevCount', 'maxEpss', 'vulns', 'error',
+  ],
+}
+
+const ASSET_EOL_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string' },
+    address: { type: 'string' },
+    port: { type: 'number' },
+    product: { type: 'string' },
+    slug: { type: 'string' },
+    version: { type: 'string' },
+    cycle: { type: 'string' },
+    status: { type: 'string' },
+    eolDate: { type: 'string' },
+    latest: { type: 'string' },
+    latestReleaseDate: { type: 'string' },
+    outdated: { type: 'boolean' },
+    error: { type: 'string' },
+  },
+  required: [
+    'name', 'address', 'port', 'product', 'slug', 'version', 'cycle', 'status',
+    'eolDate', 'latest', 'latestReleaseDate', 'outdated', 'error',
+  ],
+}
+
+const ASSET_RISK_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string' },
+    address: { type: 'string' },
+    port: { type: 'number' },
+    category: { type: 'string' },
+    level: { type: 'string' },
+    title: { type: 'string' },
+    detail: { type: 'string' },
+  },
+  required: ['name', 'address', 'port', 'category', 'level', 'title', 'detail'],
+}
+
+export const assetScanTool = {
+  name: 'asset_scan',
+  description:
+    '在已获得书面授权的范围内，对登记在授权范围清单（JSON）中的资产做非侵入式盘点：TCP 端口连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头（含安全响应头）与简单服务横幅，识别配置与暴露面风险（旧 TLS 协议/弱加密套件、证书过期/即将到期/自签、缺失 HSTS/CSP 等安全响应头、Redis/MongoDB/Docker API/Elasticsearch/Memcached 等疑似暴露、敏感端口开放），核对 OSV 漏洞与 endoflife.date 生命周期（EOL），可选生成 Markdown 报告或单文件 HTML 巡检卡片（output 以 .html 结尾）。硬性约束：只扫描清单列出的目标与端口；省略 confirm 时仅做 dry-run 预检、不发起任何网络请求；必须传入与清单中 authorizationRef 完全一致的 confirm 才会真正发包；清单需包含授权人、授权编号、有效期；拒绝云元数据/链路本地/组播地址和超出上限的网段；公网目标需在清单中显式 allowPublicTargets=true；单次最多 64 个目标、24 端口/目标、1200 次连接。只做连通性与指纹识别，不做漏洞验证、不发送攻击载荷、不尝试登录或绕过认证、不做目录爆破或压力测试。每次实际扫描会保存历史快照并与上次结果对比（新增开放端口、已关闭端口、指纹/状态变化），还会把识别到的服务指纹版本（映射表覆盖 Jetty、Undertow、Gunicorn、Werkzeug、Twisted Web、CherryPy、Waitress、Tornado、aiohttp、Uvicorn、Daphne、mod_wsgi、Meinheld、WEBrick、Phusion Passenger、Cowboy 等；nginx、Apache、IIS、PHP、OpenSSH、OpenResty、Tomcat/Coyote 等标注为未覆盖）交给 OSV 核对已知漏洞。当用户要求巡检自有资产、盘点开放端口、识别服务指纹、对比新增端口或做定时巡检时调用。',
+  parameters: {
+    type: 'object',
+    properties: {
+      path: {
+        type: 'string',
+        description: '授权范围清单 JSON 文件路径（支持相对或绝对路径）',
+      },
+      confirm: {
+        type: 'string',
+        description:
+          '授权确认：必须与授权范围清单里的 authorizationRef 完全一致才会真正执行扫描；省略时只做 dry-run 预检，不发送任何网络请求',
+      },
+      output: {
+        type: 'string',
+        description:
+          '可选。扫描完成后生成的巡检报告路径：以 .md 结尾写 Markdown 报告，以 .html 结尾写单文件 HTML 巡检卡片（可离线在浏览器打开，支持深色模式与打印）；仅在 confirm 生效并实际扫描时写入',
+      },
+      history: {
+        type: 'boolean',
+        description:
+          '可选，默认 true。是否把本次扫描写入历史快照（授权清单同目录 .vuln-hunter-history/），并与上一次扫描对比新增/关闭端口及指纹变化；设为 false 则不写快照、不做对比',
+      },
+    },
+    required: ['path'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string' },
+        mode: { type: 'string' },
+        scope: { type: 'string' },
+        authorizedBy: { type: 'string' },
+        authorizationRef: { type: 'string' },
+        validFrom: { type: 'string' },
+        validUntil: { type: 'string' },
+        plannedHosts: { type: 'number' },
+        plannedChecks: { type: 'number' },
+        executedChecks: { type: 'number' },
+        openPorts: { type: 'number' },
+        results: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              name: { type: 'string' },
+              target: { type: 'string' },
+              address: { type: 'string' },
+              checkedPorts: { type: 'number' },
+              ports: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    port: { type: 'number' },
+                    protocol: { type: 'string' },
+                    httpStatus: { type: 'number' },
+                    httpServer: { type: 'string' },
+                    tlsSubject: { type: 'string' },
+                    tlsIssuer: { type: 'string' },
+                    tlsValidTo: { type: 'string' },
+                    tlsDaysLeft: { type: 'number' },
+                    tlsProtocol: { type: 'string' },
+                    tlsCipher: { type: 'string' },
+                    missingSecurityHeaders: { type: 'array', items: { type: 'string' } },
+                    banner: { type: 'string' },
+                  },
+                  required: [
+                    'port',
+                    'protocol',
+                    'httpStatus',
+                    'httpServer',
+                    'tlsSubject',
+                    'tlsIssuer',
+                    'tlsValidTo',
+                    'tlsDaysLeft',
+                    'tlsProtocol',
+                    'tlsCipher',
+                    'missingSecurityHeaders',
+                    'banner',
+                  ],
+                },
+              },
+            },
+            required: ['name', 'target', 'address', 'checkedPorts', 'ports'],
+          },
+        },
+        skipped: { type: 'array', items: { type: 'string' } },
+        warnings: { type: 'array', items: { type: 'string' } },
+        outputPath: { type: 'string' },
+        startedAt: { type: 'string' },
+        finishedAt: { type: 'string' },
+        diff: ASSET_DIFF_SCHEMA,
+        historyPath: { type: 'string' },
+        fingerprintChecks: { type: 'array', items: ASSET_FINGERPRINT_SCHEMA },
+        fingerprintUnmapped: { type: 'array', items: { type: 'string' } },
+        risks: { type: 'array', items: ASSET_RISK_SCHEMA },
+        eolChecks: { type: 'array', items: ASSET_EOL_SCHEMA },
+        eolUnsupported: { type: 'array', items: { type: 'string' } },
+      },
+      required: [
+        'text',
+        'mode',
+        'scope',
+        'authorizedBy',
+        'authorizationRef',
+        'validFrom',
+        'validUntil',
+        'plannedHosts',
+        'plannedChecks',
+        'executedChecks',
+        'openPorts',
+        'results',
+        'skipped',
+        'warnings',
+        'outputPath',
+        'startedAt',
+        'finishedAt',
+        'diff',
+        'historyPath',
+        'fingerprintChecks',
+        'fingerprintUnmapped',
+        'risks',
+        'eolChecks',
+        'eolUnsupported',
+      ],
+    },
+    render: (_args, value) => [{ type: 'text', text: value.text }],
+    presentationMeta: (_args, value) => ({
+      kind: 'asset-scan',
+      mode: value.mode,
+      authorizationRef: value.authorizationRef,
+      plannedHosts: value.plannedHosts,
+      openPorts: value.openPorts,
+      newPorts: value.diff.added.length,
+      fingerprintHits: value.fingerprintChecks.filter((check) => check.vulnCount > 0).length,
+      highRisks: value.risks.filter((risk) => risk.level === 'high').length,
+      eolIssues: value.eolChecks.filter((check) => check.status === 'eol' || check.status === 'eol-soon').length,
+    }),
+  },
+  async execute(args, exec) {
+    const rawPath = String(args?.path ?? '').trim()
+    if (!rawPath) throw new Error('asset_scan 需要 path 参数（授权范围清单 JSON 的路径）')
+    const confirm = String(args?.confirm ?? '').trim()
+    const outputRaw = String(args?.output ?? '').trim()
+    if (outputRaw && !confirm) {
+      throw new Error('output 仅在确认并实际扫描时写入：请先完成 dry-run 预检并传入 confirm=authorizationRef')
+    }
+    const scopePath = resolve(rawPath)
+    let raw
+    try {
+      raw = await readFile(scopePath, 'utf8')
+    } catch (error) {
+      throw new Error(`读取授权范围文件失败：${scopePath}（${error?.code ?? error?.message ?? error}）`)
+    }
+    let data
+    try {
+      data = JSON.parse(raw)
+    } catch (error) {
+      throw new Error(`授权范围文件不是合法 JSON：${error?.message ?? error}`)
+    }
+    const plan = parseScopeData(data)
+    const planLines = plan.assets.map(
+      (asset) => `${asset.name}（${asset.address || `${asset.target}，域名执行时解析`}）：端口 ${asset.ports.join(', ')}`,
+    )
+
+    if (!confirm) {
+      const now = new Date().toISOString()
+      const text =
+        `授权预检通过（dry-run，未发送任何网络请求）：范围「${plan.scope}」，授权人 ${plan.authorizedBy}，授权编号 ${plan.authorizationRef}，有效期 ${plan.validFrom} ~ ${plan.validUntil}。` +
+        `计划扫描 ${plan.plannedHosts} 个目标、${plan.plannedChecks} 次 TCP 连接：${planLines.join('；')}。` +
+        (plan.warnings.length > 0 ? `注意：${plan.warnings.join('；')}。` : '') +
+        `请向用户确认后再以 confirm="${plan.authorizationRef}" 调用，届时才会真正发包。`
+      return {
+        text,
+        mode: 'dry-run',
+        scope: plan.scope,
+        authorizedBy: plan.authorizedBy,
+        authorizationRef: plan.authorizationRef,
+        validFrom: plan.validFrom,
+        validUntil: plan.validUntil,
+        plannedHosts: plan.plannedHosts,
+        plannedChecks: plan.plannedChecks,
+        executedChecks: 0,
+        openPorts: 0,
+        results: [],
+        skipped: [],
+        warnings: plan.warnings,
+        outputPath: '',
+        startedAt: now,
+        finishedAt: now,
+        diff: emptyAssetDiff(),
+        historyPath: '',
+        fingerprintChecks: [],
+        fingerprintUnmapped: [],
+        risks: [],
+        eolChecks: [],
+        eolUnsupported: [],
+      }
+    }
+    if (confirm !== plan.authorizationRef) {
+      throw new Error(
+        '授权确认不匹配：confirm 必须与授权范围清单中的 authorizationRef 完全一致；未发送任何网络请求',
+      )
+    }
+    // 报告输出路径在发包前就校验，避免后缀写错时已经扫完网络、写入快照后才报错
+    let reportPath = ''
+    let reportIsHtml = false
+    if (outputRaw) {
+      reportPath = resolve(outputRaw)
+      reportIsHtml = /\.(html|htm)$/i.test(reportPath)
+      if (!reportIsHtml && !/\.(md|markdown)$/i.test(reportPath)) {
+        throw new Error('报告输出路径需要以 .md 或 .html 结尾')
+      }
+    }
+
+    const started = new Date()
+    // 先把域名全部解析并校验完，再发包，避免“扫到一半才发现越界”
+    const targets = []
+    const skipped = []
+    for (const asset of plan.assets) {
+      if (asset.address) {
+        targets.push({ ...asset })
+        continue
+      }
+      let addresses = []
+      try {
+        const resolved = await lookup(asset.target, { all: true, verbatim: true })
+        addresses = [...new Set(resolved.map((item) => item.address))].slice(0, ASSET_MAX_RESOLVE)
+      } catch (error) {
+        skipped.push(`${asset.name}（${asset.target}）：域名解析失败（${error?.code ?? error?.message ?? error}）`)
+        continue
+      }
+      if (addresses.length === 0) {
+        skipped.push(`${asset.name}（${asset.target}）：域名未解析到地址`)
+        continue
+      }
+      for (const address of addresses) {
+        const blocked = disallowedReason(address)
+        if (blocked) {
+          throw new Error(
+            `域名 ${asset.target} 解析到禁止扫描的地址 ${address}（${blocked}），已中止，未发送扫描请求`,
+          )
+        }
+        if (isPublicIp(address) && !plan.allowPublicTargets) {
+          throw new Error(
+            `域名 ${asset.target} 解析到公网地址 ${address}；请在授权范围中设置 "allowPublicTargets": true 并确认已获授权`,
+          )
+        }
+        targets.push({ ...asset, address, sni: asset.target })
+      }
+    }
+    if (targets.length > ASSET_MAX_HOSTS) {
+      throw new Error(`域名解析后目标数量超限：${targets.length} 个，单次最多 ${ASSET_MAX_HOSTS} 个`)
+    }
+    const jobs = targets.flatMap((target) => target.ports.map((port) => ({ target, port })))
+    if (jobs.length > ASSET_MAX_CHECKS) {
+      throw new Error(`域名解析后连接次数超限：${jobs.length} 次，单次最多 ${ASSET_MAX_CHECKS} 次`)
+    }
+    const outcomes = await mapLimit(jobs, ASSET_CONCURRENCY, async (job) => {
+      if (exec?.signal?.aborted) throw new Error('扫描已取消')
+      return { job, probe: await probePort(job.target.address, job.port, job.target.sni || '') }
+    })
+    const results = targets.map((target) => ({
+      name: target.name,
+      target: target.target,
+      address: target.address,
+      checkedPorts: target.ports.length,
+      ports: outcomes
+        .filter((item) => item.job.target === target && item.probe.open)
+        .map((item) => item.probe.entry)
+        .sort((a, b) => a.port - b.port),
+    }))
+    const finished = new Date()
+    const openPorts = results.reduce((sum, item) => sum + item.ports.length, 0)
+    const durationMs = finished.getTime() - started.getTime()
+    const detailLines = results
+      .filter((item) => item.ports.length > 0)
+      .map((item) => `${item.name}（${item.address}）：${item.ports.map(describePortEntry).join('；')}`)
+
+    const warnings = [...plan.warnings]
+    const useHistory = args?.history !== false
+    let diff = emptyAssetDiff()
+    let historyPath = ''
+    if (useHistory) {
+      const historyFile = assetHistoryFile(scopePath)
+      let previous = null
+      try {
+        const snapshots = await readAssetHistory(historyFile)
+        previous = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null
+      } catch (error) {
+        warnings.push(`读取历史快照失败（${error?.code ?? error?.message ?? error}），本次不做对比`)
+      }
+      diff = previous
+        ? diffAssetSnapshots(previous, results)
+        : { baseline: true, previousAt: '', added: [], removed: [], changed: [], unchanged: 0 }
+      try {
+        await appendAssetHistory(historyFile, {
+          finishedAt: finished.toISOString(),
+          startedAt: started.toISOString(),
+          authorizationRef: plan.authorizationRef,
+          scope: plan.scope,
+          results,
+        })
+        historyPath = historyFile
+      } catch (error) {
+        warnings.push(`写入历史快照失败（${error?.code ?? error?.message ?? error}）`)
+      }
+    }
+    let fingerprintChecks = []
+    let fingerprintUnmapped = []
+    try {
+      const fp = await checkAssetFingerprints(results, exec?.signal)
+      fingerprintChecks = fp.checks
+      fingerprintUnmapped = fp.unmapped
+    } catch (error) {
+      warnings.push(`服务指纹 OSV 核对失败（${cleanText(error?.message ?? String(error), 100)}）`)
+    }
+    let eolChecks = []
+    let eolUnsupported = []
+    try {
+      const eol = await checkAssetEol(results, exec?.signal)
+      eolChecks = eol.checks
+      eolUnsupported = eol.unsupported
+    } catch (error) {
+      warnings.push(`生命周期（EOL）核对失败（${cleanText(error?.message ?? String(error), 100)}）`)
+    }
+    const risks = sortRisks([
+      ...results.flatMap((item) => item.ports.flatMap((port) => collectPortRisks(item, port))),
+      ...eolRisks(eolChecks),
+    ])
+
+    const diffText = describeDiff(diff)
+    const fingerprintText = summarizeFingerprintChecks(fingerprintChecks, fingerprintUnmapped)
+    const riskText = summarizeRisks(risks)
+    const eolText = summarizeEol(eolChecks, eolUnsupported)
+    const text =
+      `授权扫描完成（授权编号 ${plan.authorizationRef}，范围「${plan.scope}」，耗时 ${(durationMs / 1000).toFixed(1)}s）：` +
+      `扫描 ${targets.length} 个目标 / ${jobs.length} 次连接，${openPorts} 个端口开放。` +
+      (detailLines.length > 0 ? `开放端口：${detailLines.join('；')}。` : '未发现开放端口。') +
+      (diffText ? `巡检对比：${diffText}` : '') +
+      riskText +
+      eolText +
+      fingerprintText +
+      (skipped.length > 0 ? `跳过：${skipped.join('；')}。` : '') +
+      (warnings.length > 0 ? `注意：${warnings.join('；')}。` : '') +
+      '本次仅做 TCP 连通、TLS 证书、HTTP HEAD 响应头与横幅识别，未做漏洞验证或利用；结果仅代表扫描时间点的状态。'
+
+    const result = {
+      text,
+      mode: 'scanned',
+      scope: plan.scope,
+      authorizedBy: plan.authorizedBy,
+      authorizationRef: plan.authorizationRef,
+      validFrom: plan.validFrom,
+      validUntil: plan.validUntil,
+      plannedHosts: plan.plannedHosts,
+      plannedChecks: plan.plannedChecks,
+      executedChecks: jobs.length,
+      openPorts,
+      results,
+      skipped,
+      warnings,
+      outputPath: '',
+      startedAt: started.toISOString(),
+      finishedAt: finished.toISOString(),
+      diff,
+      historyPath,
+      fingerprintChecks,
+      fingerprintUnmapped,
+      risks,
+      eolChecks,
+      eolUnsupported,
+    }
+    if (reportPath) {
+      try {
+        await mkdir(dirname(reportPath), { recursive: true })
+        await writeFile(reportPath, reportIsHtml ? buildAssetHtml(result) : buildAssetMarkdown(result), 'utf8')
+      } catch (error) {
+        throw new Error(`写入资产扫描报告失败：${reportPath}（${error?.code ?? error?.message ?? error}）`)
+      }
+      result.outputPath = reportPath
+      result.text = `${text}${reportIsHtml ? '巡检卡片已写入' : '报告已写入'}：${reportPath}。`
+    }
+    return result
+  },
+}
+
+// ---------- 资产清单导出（asset_inventory） ----------
+// 只读取本地授权清单与巡检历史快照并写出一个导出文件，不发起任何网络请求。
+
+const INVENTORY_COLUMNS = [
+  ['name', '资产名称'],
+  ['target', '目标'],
+  ['address', '地址'],
+  ['port', '端口'],
+  ['protocol', '协议'],
+  ['httpStatus', 'HTTP状态'],
+  ['httpServer', '服务指纹'],
+  ['tlsSubject', 'TLS证书主题'],
+  ['tlsValidTo', 'TLS到期'],
+  ['tlsDaysLeft', '证书剩余天数'],
+  ['banner', '服务横幅'],
+  ['status', '状态'],
+  ['firstSeen', '首次发现'],
+  ['lastSeen', '最近发现'],
+]
+
+const INVENTORY_MARKDOWN_KEYS = [
+  'name',
+  'target',
+  'address',
+  'port',
+  'protocol',
+  'httpStatus',
+  'httpServer',
+  'tlsSubject',
+  'tlsValidTo',
+  'status',
+  'firstSeen',
+  'lastSeen',
+]
+
+const INVENTORY_ROW_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    name: { type: 'string' },
+    target: { type: 'string' },
+    address: { type: 'string' },
+    port: { type: 'number' },
+    protocol: { type: 'string' },
+    httpStatus: { type: 'number' },
+    httpServer: { type: 'string' },
+    tlsSubject: { type: 'string' },
+    tlsValidTo: { type: 'string' },
+    tlsDaysLeft: { type: 'number' },
+    banner: { type: 'string' },
+    status: { type: 'string' },
+    firstSeen: { type: 'string' },
+    lastSeen: { type: 'string' },
+  },
+  required: [
+    'name',
+    'target',
+    'address',
+    'port',
+    'protocol',
+    'httpStatus',
+    'httpServer',
+    'tlsSubject',
+    'tlsValidTo',
+    'tlsDaysLeft',
+    'banner',
+    'status',
+    'firstSeen',
+    'lastSeen',
+  ],
+}
+
+/** CSV 单元格：转义逗号/引号/换行，并对以 = + - @ 开头的文本加前缀，避免被表格软件当作公式执行。 */
+function csvCell(value) {
+  let text = String(value ?? '')
+  if (/^[=+\-@]/.test(text)) text = `'${text}`
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+function inventoryRow(asset, address, port, status, snapshots) {
+  if (!port) {
+    return {
+      name: asset.name,
+      target: asset.target,
+      address,
+      port: 0,
+      protocol: '',
+      httpStatus: 0,
+      httpServer: '',
+      tlsSubject: '',
+      tlsValidTo: '',
+      tlsDaysLeft: 0,
+      banner: '',
+      status,
+      firstSeen: '',
+      lastSeen: '',
+    }
+  }
+  let firstSeen = ''
+  let lastSeen = ''
+  for (const snap of snapshots) {
+    const found = (Array.isArray(snap.results) ? snap.results : []).some(
+      (item) =>
+        (item.address === address || (!asset.address && item.target === asset.target)) &&
+        (Array.isArray(item.ports) ? item.ports : []).some((p) => Number(p.port) === Number(port.port)),
+    )
+    if (found) {
+      if (!firstSeen) firstSeen = snap.finishedAt
+      lastSeen = snap.finishedAt
+    }
+  }
+  return {
+    name: asset.name,
+    target: asset.target,
+    address,
+    port: Number(port.port),
+    protocol: String(port.protocol ?? ''),
+    httpStatus: Number(port.httpStatus) || 0,
+    httpServer: String(port.httpServer ?? ''),
+    tlsSubject: String(port.tlsSubject ?? ''),
+    tlsValidTo: String(port.tlsValidTo ?? ''),
+    tlsDaysLeft: Number(port.tlsDaysLeft) || 0,
+    banner: String(port.banner ?? ''),
+    status: '开放',
+    firstSeen,
+    lastSeen,
+  }
+}
+
+function buildInventoryRows(plan, snapshots) {
+  const latest = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null
+  const rows = []
+  if (!latest) {
+    for (const asset of plan.assets) {
+      rows.push(inventoryRow(asset, asset.address || asset.target, null, '未扫描', snapshots))
+    }
+    return rows
+  }
+  for (const asset of plan.assets) {
+    const matches = latest.results.filter((item) =>
+      asset.address ? item.address === asset.address : item.target === asset.target,
+    )
+    if (matches.length === 0) {
+      rows.push(inventoryRow(asset, asset.address || asset.target, null, '未包含在最近一次扫描结果中', snapshots))
+      continue
+    }
+    for (const item of matches) {
+      const ports = Array.isArray(item.ports) ? [...item.ports].sort((a, b) => a.port - b.port) : []
+      if (ports.length === 0) {
+        rows.push(inventoryRow(asset, item.address, null, '无开放端口', snapshots))
+        continue
+      }
+      for (const port of ports) rows.push(inventoryRow(asset, item.address, port, '开放', snapshots))
+    }
+  }
+  return rows
+}
+
+function buildInventoryCsv(rows) {
+  const lines = [INVENTORY_COLUMNS.map(([, label]) => csvCell(label)).join(',')]
+  for (const row of rows) {
+    const cells = INVENTORY_COLUMNS.map(([key]) => {
+      const value = row[key]
+      if (value === 0 && (key === 'port' || key === 'httpStatus' || key === 'tlsDaysLeft')) return ''
+      return csvCell(value)
+    })
+    lines.push(cells.join(','))
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`
+}
+
+function buildInventoryMarkdown(meta, rows) {
+  const lines = []
+  lines.push('# 资产清单', '')
+  lines.push(`- 生成时间：${meta.generatedAt}`)
+  lines.push(`- 授权范围：${meta.scope}`)
+  lines.push(`- 授权人/授权部门：${meta.authorizedBy}`)
+  lines.push(`- 授权编号：${meta.authorizationRef}`)
+  lines.push(`- 授权有效期：${meta.validFrom} ~ ${meta.validUntil}`)
+  lines.push(`- 最近一次巡检：${meta.lastScanAt || '尚未扫描'}`)
+  lines.push('')
+  if (rows.length === 0) {
+    lines.push('清单为空。', '')
+    return lines.join('\n')
+  }
+  const labelOf = Object.fromEntries(INVENTORY_COLUMNS)
+  lines.push(`| ${INVENTORY_MARKDOWN_KEYS.map((key) => labelOf[key]).join(' | ')} |`)
+  lines.push(`| ${INVENTORY_MARKDOWN_KEYS.map(() => '---').join(' | ')} |`)
+  for (const row of rows) {
+    const cells = INVENTORY_MARKDOWN_KEYS.map((key) => {
+      const value = row[key]
+      if (key === 'address') return value ? `\`${value}\`` : '—'
+      if (value === 0 && (key === 'port' || key === 'httpStatus')) return '—'
+      return mdCell(value === '' ? '—' : value, 60)
+    })
+    lines.push(`| ${cells.join(' | ')} |`)
+  }
+  lines.push('')
+  lines.push('- 本清单来自本地授权清单与历史巡检快照，导出过程不发起任何网络请求。')
+  lines.push('- “未扫描”表示尚无巡检记录；“无开放端口”表示最近一次巡检时该目标的登记端口均未开放。')
+  lines.push('')
+  return lines.join('\n')
+}
+
+export const assetInventoryTool = {
+  name: 'asset_inventory',
+  description:
+    '从授权范围清单及本地巡检历史快照导出资产清单（CSV / JSON / Markdown）：包含资产名称、目标、地址、开放端口、协议、HTTP 状态、服务指纹、TLS 证书到期、状态、首次/最近发现时间。只读取本地授权清单与历史快照并写一个导出文件，不发起任何网络请求、不扫描目标。当用户要求导出资产清单、导出开放端口列表、整理资产台账或把盘点结果交给表格时调用。',
+  parameters: {
+    type: 'object',
+    properties: {
+      path: {
+        type: 'string',
+        description: '授权范围清单 JSON 文件路径（与 asset_scan 使用的相同）',
+      },
+      output: {
+        type: 'string',
+        description: '可选。导出文件路径（.csv / .json / .md）；省略时在授权清单同目录生成 asset-inventory-时间戳.<格式>',
+      },
+      format: {
+        type: 'string',
+        description: '可选。导出格式：csv（默认）、json 或 md；指定 output 时默认按扩展名推断',
+      },
+    },
+    required: ['path'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string' },
+        outputPath: { type: 'string' },
+        format: { type: 'string' },
+        scope: { type: 'string' },
+        authorizedBy: { type: 'string' },
+        authorizationRef: { type: 'string' },
+        validFrom: { type: 'string' },
+        validUntil: { type: 'string' },
+        expired: { type: 'boolean' },
+        scanned: { type: 'boolean' },
+        lastScanAt: { type: 'string' },
+        rowCount: { type: 'number' },
+        openPorts: { type: 'number' },
+        warnings: { type: 'array', items: { type: 'string' } },
+        rows: { type: 'array', items: INVENTORY_ROW_SCHEMA },
+      },
+      required: [
+        'text',
+        'outputPath',
+        'format',
+        'scope',
+        'authorizedBy',
+        'authorizationRef',
+        'validFrom',
+        'validUntil',
+        'expired',
+        'scanned',
+        'lastScanAt',
+        'rowCount',
+        'openPorts',
+        'warnings',
+        'rows',
+      ],
+    },
+    render: (_args, value) => [{ type: 'text', text: value.text }],
+    presentationMeta: (_args, value) => ({
+      kind: 'asset-inventory',
+      format: value.format,
+      rowCount: value.rowCount,
+      openPorts: value.openPorts,
+    }),
+  },
+  async execute(args) {
+    const rawPath = String(args?.path ?? '').trim()
+    if (!rawPath) throw new Error('asset_inventory 需要 path 参数（授权范围清单 JSON 的路径）')
+    const scopePath = resolve(rawPath)
+    let raw
+    try {
+      raw = await readFile(scopePath, 'utf8')
+    } catch (error) {
+      throw new Error(`读取授权范围文件失败：${scopePath}（${error?.code ?? error?.message ?? error}）`)
+    }
+    let data
+    try {
+      data = JSON.parse(raw)
+    } catch (error) {
+      throw new Error(`授权范围文件不是合法 JSON：${error?.message ?? error}`)
+    }
+    // 只读导出不受授权是否过期影响（便于归档历史结果），但会标记并在提示中提醒
+    const plan = parseScopeData(data, new Date(), { skipTimeCheck: true })
+    const expired = new Date().toISOString().slice(0, 10) > plan.validUntil
+    const snapshots = await readAssetHistory(assetHistoryFile(scopePath))
+    const latest = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null
+    const rows = buildInventoryRows(plan, snapshots)
+    const openPorts = rows.filter((row) => row.port > 0).length
+    const outputRaw = String(args?.output ?? '').trim()
+    const formatRaw = String(args?.format ?? '').trim().toLowerCase()
+    const extRaw = outputRaw.toLowerCase().match(/\.(csv|json|md|markdown)$/)?.[1] ?? ''
+    let format = formatRaw || extRaw || 'csv'
+    if (format === 'markdown') format = 'md'
+    if (!['csv', 'json', 'md'].includes(format)) {
+      throw new Error('format 仅支持 csv、json、md')
+    }
+    const outputPath = outputRaw
+      ? resolve(outputRaw)
+      : join(dirname(scopePath), `asset-inventory-${stampOf()}.${format}`)
+    const meta = {
+      generatedAt: new Date().toISOString(),
+      scope: plan.scope,
+      authorizedBy: plan.authorizedBy,
+      authorizationRef: plan.authorizationRef,
+      validFrom: plan.validFrom,
+      validUntil: plan.validUntil,
+      lastScanAt: latest?.finishedAt ?? '',
+    }
+    let content
+    if (format === 'csv') content = buildInventoryCsv(rows)
+    else if (format === 'json') content = `${JSON.stringify({ ...meta, rows }, null, 2)}\n`
+    else content = buildInventoryMarkdown(meta, rows)
+    try {
+      await mkdir(dirname(outputPath), { recursive: true })
+      await writeFile(outputPath, content, 'utf8')
+    } catch (error) {
+      throw new Error(`写入资产清单失败：${outputPath}（${error?.code ?? error?.message ?? error}）`)
+    }
+    const warnings = []
+    if (expired) {
+      warnings.push(`授权范围已于 ${plan.validUntil} 过期，本清单仅为历史巡检结果导出，继续扫描前请更新授权`)
+    }
+    if (!latest) warnings.push('尚无巡检历史快照，清单仅包含登记的资产与端口，未包含开放状态')
+    const text =
+      `已导出资产清单：${outputPath}（${format} 格式，${rows.length} 行，${openPorts} 个开放端口；` +
+      `${latest ? `基于最近一次巡检 ${latest.finishedAt}` : '尚无巡检快照，仅含登记资产'}，未发送任何网络请求）。` +
+      (warnings.length > 0 ? `注意：${warnings.join('；')}。` : '')
+    return {
+      text,
+      outputPath,
+      format,
+      scope: plan.scope,
+      authorizedBy: plan.authorizedBy,
+      authorizationRef: plan.authorizationRef,
+      validFrom: plan.validFrom,
+      validUntil: plan.validUntil,
+      expired,
+      scanned: Boolean(latest),
+      lastScanAt: latest?.finishedAt ?? '',
+      rowCount: rows.length,
+      openPorts,
+      warnings,
+      rows,
+    }
+  },
+}
+
+/**
+ * @param {import('@deepseek-ai/cordis').Context} ctx
+ */
+export function apply(ctx) {
+  ctx.tools.register(vulnLookupTool)
+  ctx.tools.register(vulnScanManifestTool)
+  ctx.tools.register(vulnReportTool)
+  ctx.tools.register(vulnFixTool)
+  ctx.tools.register(assetScanTool)
+  ctx.tools.register(assetInventoryTool)
+}

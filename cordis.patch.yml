@@ -1,0 +1,6 @@
+# vuln-hunter bundle patch
+# 安装并启用本插件后，会在当前 profile 中插入一行 vuln-hunter 插件。
+# 插件不需要任何配置项；如需禁用某一行，可在 profile 的 cordis.patch.yml 中覆盖。
+- insert:
+    - id: vuln-hunter
+      name: dsh-plugin-vuln-hunter
