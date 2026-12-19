@@ -1,5 +1,32 @@
 # 更新日志
 
+## v0.15.0
+
+- **TLS 旧协议三态探测**（`legacyTlsProbe` 默认 `true`）：
+  - 修复旧实现缺陷：Node 24 / OpenSSL 3.x 默认安全级别下，仅设置 `minVersion: 'TLSv1'` 并不会真正发出 TLS 1.0/1.1 握手（客户端会报 `ERR_SSL_NO_PROTOCOLS_AVAILABLE`），导致 `WEAK_TLS_PROTOCOLS` 分支实际为死代码、报告 TLS 段一片干净属于假象。现在对每个已确认支持 TLS 的端口额外做 TLS 1.0 / TLS 1.1 两次**锁定版本 + `ciphers: 'ALL:eNULL@SECLEVEL=0'`** 的只读握手，结果写入端口条目 `tlsProbe = { negotiated, tls13, tls12, tls11, tls10, ssl3, ssl2, reason }`。
+  - 三态判定：`enabled`（握手成功，TLS 1.0/1.1 各产出一条 `tls` 风险，公网 `critical`、内网 `high`）；`refused`（`ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION`，服务器明确拒绝，属正面证据，不产风险）；`not-probeable`（`ERR_SSL_NO_PROTOCOLS_AVAILABLE` / `ERR_TLS_INVALID_PROTOCOL_VERSION` / 预算不足 / `legacyTlsProbe=false`，客户端未提供该协议，绝不当作“已禁用”）；`indeterminate`（超时 / 连接重置 / 握手前关闭 / 其它 TLS 错误）。SSLv2/SSLv3 固定 `not-probeable`（Node/OpenSSL 3.x 无法发起）。`tls12`/`tls13` 仅记录本次正常协商结果（另一个为 `unknown`）。
+  - 修复缺陷：只支持 TLS 1.0/1.1 的服务（现代握手失败）不再被误判成 `tcp`/横幅，端口记 `protocol: 'https'`、`tlsOnly: 'legacy'` 并触发旧协议风险。
+  - 计入连接预算（`ASSET_MAX_CHECKS` 与 dry-run `plannedChecks` 估算：443/8443/9443 等常见 TLS 端口 +2；执行时按「公网目标 > 可能的 TLS 端口 > 其它」顺序分配，预算不足标 `not-probeable` 并注明），新增导出 `classifyTlsProbeError`、`probeTlsVersions`。
+- **本机监听面归属与漏扫覆盖**（显式开关：清单 `allowLocalSurface: true` 或资产 `localSurface: true`）：
+  - 新增 `scripts/local-listeners.ps1`（Windows：`Get-NetTCPConnection -State Listen` + `Get-Process` + `(Get-Item $path).VersionInfo` + `Win32_Service` 映射 + `Win32_OperatingSystem`，PowerShell 把 JSON 写到临时文件、插件以 `stdio: 'ignore'` 等退出码后读取，规避受限沙箱下子进程 stdout EPERM；脚本带 UTF-8 BOM 兼容 PowerShell 5.1）与 `scripts/local-listeners.sh`（Linux `ss -H -ltnp`、macOS `lsof`）；Linux 无 `ss` 时用 `/proc/net/tcp*` inode → `/proc/<pid>/fd` 纯 Node 反查。任何采集失败只降级为 `localSurface.available=false` + `reason`，不中断扫描。
+  - 旁路文件模式：`localListenersPath`（资产级/清单级，支持纯数组或 `{ os, listeners }`）读取本机导出的 JSON；权限/沙箱拦截时使用。Linux 采集无权限的端口进程名标 `unknown` 而不是留空。
+  - 归一化：按端口保留绑定最宽的一条（`0.0.0.0`/`::` > 具体地址 > `127.*`/`::1`），输出 `localSurface = { requested, available, source: 'plugin'|'file'|'unavailable'|'none', reason, totals{listeners,all,loopback,specific}, gaps[] }`；开放端口条目可选带 `bind` / `processName` / `service` / `exePath`（仅 `includePaths: true`）/ `fileVersion` / `product` / `company`，且只合并到显式开启 `localSurface` 的目标。
+  - 风险语义：回环（`127.0.0.1`）监听不再冒充暴露面（非高危服务与敏感端口降为 `info` 并写明「非网络暴露面」）；`bind=all` + 敏感端口在现有等级上一档（内网 `high`、公网 `critical`，detail 附进程/服务/路径）；新增 `category: 'coverage'` 的 `medium` 风险「监听面大于授权清单（实际 N 个 / 清单覆盖 M 个）」列出前 10 个未纳入清单的非回环监听（只提示，不自动扫描）。
+  - 隐私：`exePath` 默认不写入 JSON 结果与文件报告，仅 `includePaths: true` 时带出；**永不进入 Webhook 载荷（推送前剥离）与历史快照**；新增 selftest Webhook 隐私断言。
+- **指纹 → OSV 归属通道**：
+  - 通道 1 多信源：`parseHttpHead` 新增捕获 `X-Runtime` / `X-Generator` / `X-AspNet-Version` / `X-AspNetMvc-Version` / `X-Jenkins`；`fingerprintSources` 按优先级汇总 本机二进制（`localSurface`）→ `httpServer` → 横幅 → `probeVersion` → `X-Runtime` → `X-Generator` → `X-AspNet` → 证书文本；支持同端口多个可核对产品（如 nginx + Rails + Express），命中来源回记到 `fingerprintChecks[].attributionSource`。映射表新增 Rails（`railties` / RubyGems）与 Express（`express` / npm，带版本时）。
+  - 通道 2 `deepProbe`（默认 `false`）：复用 `detectExposedService` 结论，对 Redis（`INFO server`）、Memcached（`version`）、Docker Remote API（`GET /version`）、Elasticsearch（`GET /`）发一次标准只读版本查询，结果写入 `probeVersion` 并接入指纹/EOL；MongoDB 需二进制 wire protocol 不做探测并写入 warnings；实际请求记录在顶层 `deepProbes`，计入连接预算。
+  - 通道 3 本机归属：新增导出 `parseLocalFingerprint`、`normalizeFileVersion`（逗号版本 `2017,09,25,3` → `2017.09.25.3`、去 `(WinBuild…)` 后缀）；本机开源组件（nginx/apache/mysqld/postgres/redis/dockerd/node/python 等）进入 EOL 通道，专有商业软件带版本进入 `no-intel-source`，无版本进入 `local-binary`，Windows 系统进程（svchost/services/lsass 等）归为 OS 组件由 OS EOL 覆盖。
+  - `fingerprintUnmapped` 每条带原因分类 `[no-osv-ecosystem]` / `[version-not-exposed]` / `[no-intel-source]` / `[budget-exceeded]` / `[local-binary]`，摘要按分类计数；已识别版本的 Express 不再重复报「响应头不含版本」。
+- **EOL 扩充与操作系统通道**：
+  - `EOL_RULES` 从 6 扩到 30+ 产品（新增 Redis、MongoDB、Elasticsearch、Memcached、MySQL、MariaDB、PostgreSQL、RabbitMQ、Kafka、Traefik、HAProxy、Envoy、Consul、Vault、Jenkins、GitLab、Grafana、Prometheus、Node.js、Go、Ruby、.NET、Caddy、Rails、Django、Spring Boot、WordPress、Drupal、Joomla 等），全部 slug 经 endoflife.date 实测校验并导出 `VERIFIED_EOL_SLUGS` 白名单（selftest 断言防 404 slug）；`EOL_UNSUPPORTED_RULES` 补充 OpenSSH/OpenResty/IIS/Java/Exchange 及原因；`ASSET_MAX_EOL_CHECKS` 30 → 60。
+  - 操作系统 EOL：Windows 按 build 在周期 `latest` 中反查（`10.0.19045 → 10-22h2`），再退回 `DisplayVersion`，都失败写 `eolUnknown` 不猜；Linux 支持 Ubuntu/Debian（版本号数字段归一匹配）。已 EOL 报 `high`（授权范围含公网/对外服务宿主机时 `critical`），detail 带 ESU 扩展支持日期；`eolChecks` 增加 `extendedSupport`、`os` 字段；新增 `eolUnknown[]` 列出识别到产品但版本拿不到/未匹配周期的条目。实测本机 Windows 10 22H2（10.0.19045）命中 `10-22h2`，EOL `2025-10-14`，ESU `2028-10-10`。
+  - 导出 `matchEolCycle` 供语义回归测试（`1.18.0→1.18`、`1.1.1k→1.1.1` 行为不变）、导出 `EOL_RULES`、`matchOsEolCycle`、`normalizeOsInfo`、`summarizeLocalListeners`。
+- 报告与卡片：Markdown/HTML 新增「本机监听面归属」章节（含未采集提示、totals、清单外监听表前 15）、端口表/卡片新增本机归属与 TLS 版本探测/只读版本查询信息、EOL 表新增扩展支持与 OS 行、未纳入 OSV 核对的原因分类说明、新增边界说明（TLS 三态、localSurface 隐私、OS EOL）。
+- `asset_scan` 新增参数 `includePaths` / `legacyTlsProbe` / `deepProbe`；输出新增 `localSurface` / `eolUnknown` / `deepProbes`，端口条目新增可选 `tlsOnly` / `tlsProbe` / `probeVersion` / 本机归属字段，`fingerprintChecks` 新增 `attributionSource`，`eolChecks` 新增 `extendedSupport` / `os`（schema 同步）。
+- 夹具：`examples/fixtures/local-listeners.json`（本机实测 77 条：全网卡 32 / 回环 43 / 指定地址 2；16900 `BarRemoteSrv` 2018,07,17,1）、`examples/fixtures/legacy-tls/` 自签测试证书（仅用于本地 selftest TLS 服务器）。
+- 自检扩到 34 项（新增 [31] TLS 旧协议三态探测、[32] 本机监听面归属与 OS EOL（含降级路径、includePaths、Webhook 不含 exePath）、[33] 指纹归属多信源与 deepProbe、[34] EOL 白名单与 OS 周期匹配）。
+
 ## v0.14.0
 
 - **lockfile 生态扩展（零依赖、内置窄解析器，不执行任何外部包管理器命令）**：

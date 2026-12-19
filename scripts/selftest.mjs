@@ -9,8 +9,24 @@ import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename as basenameOf, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
-import { apply, buildMarkdown, collectPortRisks, runScan, truncateDeps } from '../index.js'
+import {
+  EOL_RULES,
+  VERIFIED_EOL_SLUGS,
+  apply,
+  buildMarkdown,
+  classifyTlsProbeError,
+  collectPortRisks,
+  matchEolCycle,
+  matchOsEolCycle,
+  normalizeFileVersion,
+  parseLocalFingerprint,
+  probeTlsVersions,
+  runScan,
+  summarizeLocalListeners,
+  truncateDeps,
+} from '../index.js'
 
 const fixture = (name) => fileURLToPath(new URL(`../examples/vulnerable-app/${name}`, import.meta.url))
 const newFixture = (rel) => fileURLToPath(new URL(`../examples/fixtures/${rel}`, import.meta.url))
@@ -359,14 +375,17 @@ console.log('[15] lockfile 扫描通过：', lockScan.text.slice(0, 90) + '…')
 const ASSET_KEYS = [
   'authorizationRef',
   'authorizedBy',
+  'deepProbes',
   'diff',
   'eolChecks',
+  'eolUnknown',
   'eolUnsupported',
   'executedChecks',
   'fingerprintChecks',
   'fingerprintUnmapped',
   'finishedAt',
   'historyPath',
+  'localSurface',
   'mode',
   'notification',
   'openPorts',
@@ -1733,6 +1752,390 @@ const caseNpm = await runScan(join(caseDir, 'package.json'))
 assert.equal(caseNpm.scanned, 1, 'npm 包名去重不区分大小写')
 await rm(caseDir, { recursive: true, force: true })
 console.log('[30] 扫描上限排序与大小写去重通过：直接依赖优先保留，Go 保留大小写、npm 不区分')
+
+// [31] TLS 旧协议三态探测：锁定版本 + SECLEVEL=0 区分 enabled / refused / not-probeable，修复仅旧 TLS 服务被误判成 tcp
+const tlsKey = await readFile(newFixture('legacy-tls/tls-key.pem'))
+const tlsCert = await readFile(newFixture('legacy-tls/tls-cert.pem'))
+const legacyTlsServer = tls.createServer(
+  { key: tlsKey, cert: tlsCert, minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ciphers: 'ALL@SECLEVEL=0' },
+  (sock) => sock.end('ok'),
+)
+await new Promise((resolvePromise) => legacyTlsServer.listen(0, '127.0.0.1', resolvePromise))
+const legacyTlsPort = legacyTlsServer.address().port
+const modernTlsServer = tls.createServer({ key: tlsKey, cert: tlsCert, minVersion: 'TLSv1.2' }, (sock) => sock.end('ok'))
+await new Promise((resolvePromise) => modernTlsServer.listen(0, '127.0.0.1', resolvePromise))
+const modernTlsPort = modernTlsServer.address().port
+const tlsOnlyServer = tls.createServer(
+  { key: tlsKey, cert: tlsCert, minVersion: 'TLSv1', maxVersion: 'TLSv1', ciphers: 'ALL@SECLEVEL=0' },
+  (sock) => sock.end('ok'),
+)
+await new Promise((resolvePromise) => tlsOnlyServer.listen(0, '127.0.0.1', resolvePromise))
+const tlsOnlyPort = tlsOnlyServer.address().port
+const scope31 = await writeAssetScope('scope-tls-probe.json', {
+  authorizationRef: 'SELFTEST-REF-031',
+  assets: [{ target: '127.0.0.1', name: 'TLS三态自测', ports: [legacyTlsPort, modernTlsPort, tlsOnlyPort] }],
+})
+const scan31 = await assetTool.execute({ path: scope31, confirm: 'SELFTEST-REF-031', history: false })
+assert.deepEqual(Object.keys(scan31).sort(), ASSET_KEYS)
+assert.equal(scan31.openPorts, 3)
+const legacyEntry = scan31.results[0].ports.find((item) => item.port === legacyTlsPort)
+const modernEntry = scan31.results[0].ports.find((item) => item.port === modernTlsPort)
+const onlyEntry = scan31.results[0].ports.find((item) => item.port === tlsOnlyPort)
+assert.ok(legacyEntry && modernEntry && onlyEntry)
+assert.equal(legacyEntry.tlsOnly, 'legacy', '只支持 TLS 1.0/1.1 的端口应识别为 legacy TLS，而不是退化成 tcp')
+assert.equal(legacyEntry.protocol, 'https')
+assert.equal(legacyEntry.tlsProbe.tls10, 'enabled')
+assert.equal(legacyEntry.tlsProbe.tls11, 'enabled')
+assert.equal(legacyEntry.tlsProbe.ssl3, 'not-probeable', 'SSLv3 必须如实标 not-probeable')
+assert.equal(legacyEntry.tlsProbe.ssl2, 'not-probeable')
+const legacyRisks = scan31.risks.filter((risk) => risk.category === 'tls' && risk.port === legacyTlsPort)
+assert.equal(legacyRisks.length, 2, '旧协议服务器应产出 2 条 TLS 风险（协商到的旧协议 + 另一旧版本仍启用）')
+assert.ok(legacyRisks.every((risk) => risk.level === 'high'))
+assert.equal(modernEntry.tlsProbe.tls10, 'refused', '现代服务器应明确拒绝 TLS 1.0（正面证据）')
+assert.equal(modernEntry.tlsProbe.tls11, 'refused')
+assert.equal(modernEntry.tlsProbe.tls13, 'enabled')
+assert.equal(modernEntry.tlsProbe.ssl3, 'not-probeable')
+assert.equal(
+  scan31.risks.filter((risk) => risk.category === 'tls' && risk.port === modernTlsPort).length,
+  0,
+  '现代服务器不应产出 TLS 旧协议风险',
+)
+assert.equal(onlyEntry.tlsOnly, 'legacy')
+assert.notEqual(onlyEntry.protocol, 'tcp', '仅 TLS 1.0 的服务器不得退化成 tcp')
+assert.equal(onlyEntry.tlsProbe.tls10, 'enabled')
+assert.ok(
+  ['refused', 'indeterminate', 'not-probeable'].includes(onlyEntry.tlsProbe.tls11),
+  '仅 TLS 1.0 的服务器不得把 TLS 1.1 标为 enabled（OpenSSL 客户端侧报 ERR_SSL_UNSUPPORTED_PROTOCOL 时如实标 indeterminate）',
+)
+// 错误分类：ERR_SSL_NO_PROTOCOLS_AVAILABLE 是客户端未提供协议 → not-probeable，绝不能归类成 refused
+assert.equal(classifyTlsProbeError({ code: 'ERR_SSL_NO_PROTOCOLS_AVAILABLE' }), 'not-probeable')
+assert.equal(classifyTlsProbeError({ code: 'ERR_TLS_INVALID_PROTOCOL_VERSION' }), 'not-probeable')
+assert.equal(classifyTlsProbeError({ code: 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' }), 'refused')
+assert.equal(classifyTlsProbeError(new Error('read ECONNRESET')), 'indeterminate')
+const offProbe = await probeTlsVersions('127.0.0.1', modernTlsPort, '', { negotiated: 'TLSv1.2', enabled: false })
+assert.equal(offProbe.tls10, 'not-probeable')
+assert.equal(offProbe.tls11, 'not-probeable')
+assert.ok(offProbe.reason.includes('legacyTlsProbe=false'))
+for (const srv of [legacyTlsServer, modernTlsServer, tlsOnlyServer]) {
+  srv.close()
+  srv.closeAllConnections?.()
+}
+console.log('[31] TLS 旧协议三态探测通过：enabled/refused/not-probeable、仅旧 TLS 标记 legacy、NO_PROTOCOLS 归类 not-probeable')
+
+// [32] 本机监听面归属：归一化/广端口优先级、本机二进制归属、回环降级、全网卡敏感端口上调、降级路径与 OS EOL
+const fixtureListeners = JSON.parse(await readFile(newFixture('local-listeners.json'), 'utf8'))
+const listenerSummary = summarizeLocalListeners(fixtureListeners)
+assert.deepEqual(listenerSummary.totals, { listeners: 77, all: 32, loopback: 43, specific: 2 })
+const barRemote = listenerSummary.byPort.get(16900)
+assert.equal(barRemote.processName, 'BarRemoteSrv')
+assert.equal(barRemote.bind, 'all')
+assert.equal(barRemote.fileVersion, '2018,07,17,1')
+assert.equal(barRemote.service, 'BarRemote2')
+const barRemoteFp = parseLocalFingerprint(barRemote)
+assert.ok(barRemoteFp, '16900 应有本机二进制归属')
+assert.equal(barRemoteFp.kind, 'no-intel-source', '专有商业软件应归入无公开情报源')
+assert.ok(barRemoteFp.label.includes('BarRemoteSrv') && barRemoteFp.label.includes('BarRemote'))
+assert.ok(barRemoteFp.label.includes('2018.07.17.1'), '逗号版本号应归一为点分')
+assert.equal(normalizeFileVersion('2017,09,25,3'), '2017.09.25.3')
+assert.equal(normalizeFileVersion('10.0.19041.1 (WinBuild.160101.0800)'), '10.0.19041.1')
+const barMonitorFp = parseLocalFingerprint(listenerSummary.byPort.get(1058))
+assert.equal(barMonitorFp.kind, 'no-intel-source')
+assert.ok(barMonitorFp.label.includes('2017.09.25.3'))
+assert.ok(/^\d+(\.\d+)+$/.test(normalizeFileVersion('2017,09,25,3')), '归一后的版本号应为点分数字，可进入版本比较')
+// 回环端口不再冒充暴露面：普通回环端口与敏感回环端口都降为 info 且注明非网络暴露面
+const loopbackPlain = collectPortRisks(
+  { name: '本机', address: '127.0.0.1', isPublic: false },
+  { port: 5764, protocol: 'tcp', httpStatus: 0, httpServer: '', banner: '', missingSecurityHeaders: [], bind: 'loopback', processName: 'DeepSeek Harness', service: '' },
+)
+assert.equal(loopbackPlain.length, 1)
+assert.equal(loopbackPlain[0].level, 'info')
+assert.ok(loopbackPlain[0].detail.includes('非网络暴露面'))
+const loopbackSensitive = collectPortRisks(
+  { name: '本机', address: '127.0.0.1', isPublic: false },
+  { port: 3306, protocol: 'tcp', httpStatus: 0, httpServer: '', banner: '', missingSecurityHeaders: [], bind: 'loopback', processName: 'mysqld', service: '' },
+)
+assert.equal(loopbackSensitive[0].level, 'info')
+assert.ok(loopbackSensitive[0].detail.includes('非网络暴露面'))
+// 全网卡敏感端口（内网）上调为高，并附进程名与路径（exePath 存在时才写）
+const allSensitive = collectPortRisks(
+  { name: '本机', address: '10.0.0.5', isPublic: false },
+  { port: 3306, protocol: 'tcp', httpStatus: 0, httpServer: '', banner: '', missingSecurityHeaders: [], bind: 'all', processName: 'mysqld', service: 'MySQL80', exePath: 'C:/mysql/bin/mysqld.exe' },
+)
+assert.equal(allSensitive[0].level, 'high')
+assert.ok(allSensitive[0].title.includes('mysqld') && allSensitive[0].detail.includes('mysqld'))
+assert.ok(allSensitive[0].detail.includes('C:/mysql/bin/mysqld.exe'))
+// 端到端：文件模式监听面归属 + 清单外监听覆盖风险 + 本机 OS EOL
+const localScopeDir = join(assetDir, 'local-surface-032')
+await mkdir(localScopeDir, { recursive: true })
+const localServer = http.createServer((req, res) => {
+  res.writeHead(200, { Server: 'local-selftest/1.0' })
+  res.end('ok')
+})
+await new Promise((resolvePromise) => localServer.listen(0, '127.0.0.1', resolvePromise))
+const localOpenPort = localServer.address().port
+const localListenersPath = join(localScopeDir, 'listeners.json')
+await writeFile(
+  localListenersPath,
+  JSON.stringify({
+    os: { family: 'windows', name: 'Windows 10 专业版', version: '10.0.19045', build: '19045', displayVersion: '22H2' },
+    listeners: [
+      { port: localOpenPort, address: '127.0.0.1', bind: 'loopback', processName: 'selftest-node', service: '', exePath: 'C:/Users/secret/selftest.exe', fileVersion: '', product: '', company: '' },
+      { port: 16900, address: '0.0.0.0', bind: 'all', processName: 'BarRemoteSrv', service: 'BarRemote2', exePath: 'C:/Program/NBMS/BarRemoteSrv.exe', fileVersion: '2018,07,17,1', product: 'BarRemote', company: '' },
+    ],
+  }),
+  'utf8',
+)
+const scope32 = join(localScopeDir, 'scope.json')
+await writeFile(
+  scope32,
+  JSON.stringify({
+    ...assetScopeBase,
+    authorizationRef: 'SELFTEST-REF-032',
+    allowLocalSurface: true,
+    assets: [{ target: '127.0.0.1', name: '本机自测', ports: [localOpenPort], localListenersPath }],
+  }),
+  'utf8',
+)
+const localMdPath = join(localScopeDir, 'report.md')
+const scan32 = await assetTool.execute({ path: scope32, confirm: 'SELFTEST-REF-032', output: localMdPath, history: false })
+assert.deepEqual(Object.keys(scan32).sort(), ASSET_KEYS)
+assert.equal(scan32.localSurface.requested, true)
+assert.equal(scan32.localSurface.available, true)
+assert.equal(scan32.localSurface.source, 'file')
+assert.deepEqual(scan32.localSurface.totals, { listeners: 2, all: 1, loopback: 1, specific: 0 })
+assert.deepEqual(scan32.localSurface.gaps.map((gap) => gap.port), [16900])
+const localEntry = scan32.results[0].ports[0]
+assert.equal(localEntry.bind, 'loopback')
+assert.equal(localEntry.processName, 'selftest-node')
+assert.equal(localEntry.exePath, undefined, 'includePaths 未开启时结果不应包含 exePath')
+const coverageRiskItem = scan32.risks.find((risk) => risk.category === 'coverage')
+assert.ok(coverageRiskItem, '清单外监听应产出覆盖风险')
+assert.equal(coverageRiskItem.level, 'medium')
+assert.ok(
+  coverageRiskItem.title.includes('监听面大于授权清单') &&
+    coverageRiskItem.title.includes('实际 1 个') &&
+    coverageRiskItem.title.includes('清单覆盖 0 个'),
+  '覆盖风险标题应显示实际与清单覆盖数量',
+)
+assert.ok(coverageRiskItem.detail.includes('16900') && coverageRiskItem.detail.includes('BarRemoteSrv'))
+assert.ok(
+  scan32.risks.some((risk) => risk.level === 'info' && risk.category === 'port' && risk.detail.includes('非网络暴露面')),
+  '回环端口应作为提示而非暴露面',
+)
+const osEol = scan32.eolChecks.find((check) => check.os === true)
+assert.ok(osEol, '应产出本机操作系统 EOL 核对')
+assert.equal(osEol.slug, 'windows')
+assert.equal(osEol.cycle, '10-22h2')
+assert.equal(osEol.eolDate, '2025-10-14')
+assert.equal(osEol.status, 'eol')
+assert.equal(osEol.extendedSupport, '2028-10-10')
+const osRisk = scan32.risks.find((risk) => risk.category === 'eol' && risk.level === 'high' && risk.title.includes('本机操作系统'))
+assert.ok(osRisk, '本机 OS 已 EOL 应报高风险')
+assert.ok(osRisk.detail.includes('2028-10-10'), 'OS EOL 说明应包含 ESU 扩展支持日期')
+const localMd = await readFile(localMdPath, 'utf8')
+assert.ok(localMd.includes('## 本机监听面归属'))
+assert.ok(localMd.includes('监听面大于授权清单'))
+assert.ok(!localMd.includes('C:/Users/secret/selftest.exe'), 'includePaths 未开启时报告不应写入 exePath')
+assert.ok(!localMd.includes('BarRemoteSrv.exe'))
+const scan32Paths = await assetTool.execute({ path: scope32, confirm: 'SELFTEST-REF-032', history: false, includePaths: true })
+assert.equal(scan32Paths.results[0].ports[0].exePath, 'C:/Users/secret/selftest.exe', 'includePaths=true 时才带出 exePath')
+// 隐私边界：即使 includePaths=true，Webhook 载荷也绝不能出现 exePath / 用户名路径
+const privacyHits = []
+const privacyHook = http.createServer((req, res) => {
+  const chunks = []
+  req.on('data', (chunk) => chunks.push(chunk))
+  req.on('end', () => {
+    privacyHits.push(Buffer.concat(chunks).toString('utf8'))
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"errcode":0}')
+  })
+})
+await new Promise((resolvePromise) => privacyHook.listen(0, '127.0.0.1', resolvePromise))
+const privacyHookUrl = `http://127.0.0.1:${privacyHook.address().port}/hook`
+const scan32Hook = await assetTool.execute({
+  path: scope32,
+  confirm: 'SELFTEST-REF-032',
+  history: false,
+  includePaths: true,
+  webhook: privacyHookUrl,
+  webhookType: 'generic',
+  webhookAlways: true,
+})
+assert.equal(scan32Hook.notification.sent, true, 'Webhook 应发送成功')
+assert.equal(privacyHits.length, 1)
+const privacyPayload = privacyHits[0]
+assert.ok(privacyPayload.length > 0)
+assert.ok(!privacyPayload.includes('selftest.exe'), 'Webhook 载荷不得包含 exePath（selftest.exe）')
+assert.ok(!privacyPayload.includes('BarRemoteSrv.exe'), 'Webhook 载荷不得包含 exePath（BarRemoteSrv.exe）')
+assert.ok(!privacyPayload.includes('C:/Users/secret'), 'Webhook 载荷不得包含用户目录路径')
+assert.ok(!privacyPayload.includes('C:/Program/NBMS'), 'Webhook 载荷不得包含本机安装路径')
+assert.ok(!JSON.stringify(scan32Hook.notification).includes('.exe'), 'notification.reasons 也不得包含 exePath')
+privacyHook.close()
+privacyHook.closeAllConnections?.()
+// 降级路径：localListenersPath 不存在 → available=false、reason 非空、不抛错、报告提示未采集本机监听面
+const scopeBad = join(localScopeDir, 'scope-bad-listeners.json')
+await writeFile(
+  scopeBad,
+  JSON.stringify({
+    ...assetScopeBase,
+    authorizationRef: 'SELFTEST-REF-032B',
+    assets: [
+      {
+        target: '127.0.0.1',
+        name: '本机降级自测',
+        ports: [localOpenPort],
+        localSurface: true,
+        localListenersPath: join(localScopeDir, 'missing-listeners.json'),
+      },
+    ],
+  }),
+  'utf8',
+)
+const badMdPath = join(localScopeDir, 'report-bad.md')
+const scanBad = await assetTool.execute({ path: scopeBad, confirm: 'SELFTEST-REF-032B', output: badMdPath, history: false })
+assert.equal(scanBad.localSurface.requested, true)
+assert.equal(scanBad.localSurface.available, false)
+assert.ok(scanBad.localSurface.reason.length > 0, '采集失败时 reason 不能为空')
+assert.equal(scanBad.openPorts, 1, '监听面采集失败不应中断扫描主流程')
+const badMd = await readFile(badMdPath, 'utf8')
+assert.ok(badMd.includes('未采集本机监听面'), '报告应提示未采集本机监听面')
+const dry32 = await assetTool.execute({ path: scope32 })
+assert.equal(dry32.localSurface.requested, true)
+assert.equal(dry32.localSurface.available, false)
+assert.equal(dry32.executedChecks, 0)
+localServer.close()
+localServer.closeAllConnections?.()
+console.log(
+  '[32] 本机监听面归属与 OS EOL 通过：77/32/43/2、16900 BarRemoteSrv、回环降级、覆盖风险、降级路径、Windows 10 22H2 已 EOL',
+)
+
+// [33] 指纹归属多信源 + deepProbe 只读版本查询 + 未覆盖原因分类
+const fpServer = http.createServer((req, res) => {
+  res.writeHead(200, {
+    Server: 'nginx/1.18.0',
+    'X-Powered-By': 'Express: 4.18.2',
+    'X-Runtime': 'Rails/7.1.3',
+    'X-Generator': 'WordPress 6.4.2',
+  })
+  res.end('ok')
+})
+await new Promise((resolvePromise) => fpServer.listen(0, '127.0.0.1', resolvePromise))
+const fpPort = fpServer.address().port
+const redisFakeSockets = new Set()
+const redisFake = net.createServer((socket) => {
+  redisFakeSockets.add(socket)
+  socket.on('close', () => redisFakeSockets.delete(socket))
+  socket.on('error', () => {})
+  socket.on('data', (chunk) => {
+    const text = chunk.toString('utf8')
+    if (/INFO/i.test(text)) socket.end('# Server\r\nredis_version:4.0.14\r\n')
+    else socket.end("-ERR unknown command 'HEAD'\r\n")
+  })
+})
+await new Promise((resolvePromise) => redisFake.listen(0, '127.0.0.1', resolvePromise))
+const redisFakePort = redisFake.address().port
+const scope33 = await writeAssetScope('scope-channels.json', {
+  authorizationRef: 'SELFTEST-REF-033',
+  assets: [{ target: '127.0.0.1', name: '指纹通道自测', ports: [fpPort, redisFakePort] }],
+})
+const scan33 = await assetTool.execute({ path: scope33, confirm: 'SELFTEST-REF-033', history: false, deepProbe: true })
+assert.deepEqual(Object.keys(scan33).sort(), ASSET_KEYS)
+assert.equal(scan33.openPorts, 2)
+const expressCheck = scan33.fingerprintChecks.find((check) => check.product === 'Express')
+assert.ok(expressCheck, 'X-Powered-By: Express: 4.18.2 应识别为 Express')
+assert.equal(expressCheck.ecosystem, 'npm')
+assert.equal(expressCheck.package, 'express')
+assert.equal(expressCheck.version, '4.18.2')
+assert.ok(expressCheck.vulnCount > 0, 'express@4.18.2 应命中 OSV 漏洞')
+assert.equal(expressCheck.attributionSource, 'httpServer')
+const railsCheck = scan33.fingerprintChecks.find((check) => check.package === 'railties')
+assert.ok(railsCheck, 'X-Runtime: Rails/7.1.3 应识别为 Rails 并映射 railties')
+assert.equal(railsCheck.ecosystem, 'RubyGems')
+assert.equal(railsCheck.version, '7.1.3')
+assert.equal(railsCheck.attributionSource, 'xRuntime')
+assert.ok(
+  scan33.fingerprintUnmapped.some((item) => item.includes('nginx 1.18.0') && item.includes('[no-osv-ecosystem]')),
+  'nginx 应带 no-osv-ecosystem 分类',
+)
+assert.ok(
+  scan33.fingerprintUnmapped.some((item) => item.includes('WordPress') && item.includes('[no-osv-ecosystem]')),
+  'X-Generator WordPress 应带 no-osv-ecosystem 分类',
+)
+assert.ok(
+  !scan33.fingerprintUnmapped.some((item) => item.includes('Express（响应头不含版本）')),
+  '已带版本识别为 Express 的端口不应再报“Express 响应头不含版本”',
+)
+assert.ok(scan33.eolChecks.some((check) => check.slug === 'wordpress' && check.version === '6.4.2'), 'X-Generator WordPress 应进入 EOL')
+assert.ok(scan33.eolChecks.some((check) => check.slug === 'rails' && check.version === '7.1.3'), 'X-Runtime Rails 应进入 EOL')
+// deepProbe：假 Redis 返回 redis_version:4.0.14 → 进入指纹链与 EOL
+const redisEntry = scan33.results[0].ports.find((item) => item.port === redisFakePort)
+assert.equal(redisEntry.probeVersion, 'Redis 4.0.14')
+assert.ok(
+  scan33.deepProbes.some((item) => item.includes('Redis INFO server') && item.includes('Redis 4.0.14')),
+  'deepProbes 应记录实际发出的只读版本查询',
+)
+const redisEol = scan33.eolChecks.find((check) => check.slug === 'redis')
+assert.ok(redisEol, 'Redis 4.0.14 应进入 EOL 核对')
+assert.equal(redisEol.version, '4.0.14')
+assert.equal(redisEol.product, 'Redis')
+assert.ok(scan33.risks.some((risk) => risk.category === 'service' && risk.port === redisFakePort && risk.level === 'high'))
+// deepProbe 默认关闭时不应发送协议版本查询
+const scan33off = await assetTool.execute({ path: scope33, confirm: 'SELFTEST-REF-033', history: false })
+assert.equal(scan33off.results[0].ports.find((item) => item.port === redisFakePort).probeVersion, undefined)
+assert.equal(scan33off.deepProbes.length, 0)
+assert.ok(scan33off.fingerprintChecks.some((check) => check.package === 'express'), '多信源提取不依赖 deepProbe')
+assert.equal(scan33off.results[0].ports.find((item) => item.port === fpPort).tlsProbe, undefined, '非 TLS 端口不应带 tlsProbe')
+fpServer.close()
+fpServer.closeAllConnections?.()
+for (const socket of redisFakeSockets) socket.destroy()
+redisFake.close()
+console.log('[33] 指纹归属多信源与 deepProbe 通过：Express/Rails/WordPress 多信源、原因分类、Redis INFO server → EOL')
+
+// [34] EOL 规则白名单、matchEolCycle 语义回归与 OS 周期匹配
+const verifiedSlugs = new Set(VERIFIED_EOL_SLUGS)
+for (const rule of EOL_RULES) assert.ok(verifiedSlugs.has(rule.slug), `EOL_RULES 含未经校验的 slug：${rule.slug}`)
+for (const badSlug of ['java', 'openjdk', 'apache-tomcat', 'iis', 'openssh', 'flask', 'nacos']) {
+  assert.ok(!EOL_RULES.some((rule) => rule.slug === badSlug), `不应包含 404 slug：${badSlug}`)
+}
+assert.ok(EOL_RULES.length >= 30, 'EOL 规则应扩充到 30+ 产品')
+const redisVersionRule = EOL_RULES.find((rule) => rule.slug === 'redis' && rule.re.test('redis_version:4.0.14'))
+assert.ok(redisVersionRule, '应有可匹配 Redis INFO 输出的 EOL 规则')
+assert.equal(redisVersionRule.re.exec('redis_version:4.0.14')[1], '4.0.14')
+assert.equal(EOL_RULES.find((rule) => rule.slug === 'tomcat').re.exec('Apache Tomcat/9.0.65')[1], '9.0.65')
+const fakeCycles = [
+  { cycle: '1.18', eol: '2021-04-26', latest: '1.18.0' },
+  { cycle: '1.20', eol: '2021-05-25', latest: '1.20.2' },
+  { cycle: '1.1.1', eol: '2023-09-11', latest: '1.1.1w' },
+]
+assert.equal(matchEolCycle(fakeCycles, '1.18.0').cycle, '1.18', '最长数字前缀语义保持不变')
+assert.equal(matchEolCycle(fakeCycles, '1.1.1k').cycle, '1.1.1')
+assert.equal(matchEolCycle(fakeCycles, '24.0.7'), null)
+const winCycles = [
+  { cycle: '10-21h2', eol: '2023-06-13', latest: '10.0.19044', extendedSupport: '2026-06-13' },
+  { cycle: '10-22h2', eol: '2025-10-14', latest: '10.0.19045', extendedSupport: '2028-10-10' },
+]
+const winHit = matchOsEolCycle('windows', winCycles, {
+  family: 'windows',
+  name: 'Windows 10 专业版',
+  version: '10.0.19045',
+  build: '19045',
+  displayVersion: '22H2',
+})
+assert.equal(winHit.cycle, '10-22h2')
+assert.equal(winHit.eol, '2025-10-14')
+assert.equal(winHit.extendedSupport, '2028-10-10')
+assert.equal(
+  matchOsEolCycle('windows', winCycles, { family: 'windows', version: '10.0.99999', build: '99999', displayVersion: '22H2' }).cycle,
+  '10-22h2',
+  'build 找不到时退回 DisplayVersion',
+)
+assert.equal(
+  matchOsEolCycle('windows', winCycles, { family: 'windows', version: '10.0.99999', build: '99999', displayVersion: '99H9' }),
+  null,
+  '两条都失败应返回 null，不猜测',
+)
+assert.equal(matchOsEolCycle('ubuntu', [{ cycle: '22.04', eol: '2027-04-01' }], { family: 'linux', id: 'ubuntu', version: '22.04' }).cycle, '22.04')
+console.log('[34] EOL 白名单与 OS 周期匹配通过：EOL_RULES 全部 slug 已校验、matchEolCycle 语义不变、Windows 10 22H2 命中 10-22h2')
 
 await new Promise((resolvePromise) => assetServer.close(resolvePromise))
 await new Promise((resolvePromise) => assetServer2.close(resolvePromise))

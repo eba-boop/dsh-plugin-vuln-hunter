@@ -1,6 +1,6 @@
 # dsh-plugin-vuln-hunter
 
-DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS 与 CISA KEV 排出风险优先级；支持单个查询、依赖清单与 lockfile（npm / pnpm / yarn / Cargo / Go，含传递依赖）批量扫描、生成 Markdown 报告、在用户确认后安全地升级修复，以及在书面授权范围内做非侵入式授权资产盘点（历史快照对比、16 类中间件服务指纹 OSV 核对、配置与暴露面风险识别（TLS 协议/弱套件、证书到期、安全响应头、Redis/MongoDB/Docker API 等暴露）、endoflife.date 生命周期（EOL）核对、Markdown 报告 / HTML 巡检卡片、资产清单导出、命令行定时巡检）。零 npm 依赖，Node.js 18+。
+DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS 与 CISA KEV 排出风险优先级；支持单个查询、依赖清单与 lockfile（npm / pnpm / yarn / Cargo / Go，含传递依赖）批量扫描、生成 Markdown 报告、在用户确认后安全地升级修复，以及在书面授权范围内做非侵入式授权资产盘点（历史快照对比、18 类服务指纹 OSV 核对 + 多信源归属与原因分类、配置与暴露面风险识别（TLS 协议/弱套件、证书到期、安全响应头、Redis/MongoDB/Docker API 等暴露）、TLS 1.0/1.1 锁定版本三态探测、本机监听面归属（端口→进程/服务/文件版本）与漏扫覆盖对比、endoflife.date 生命周期（EOL）核对（30+ 产品 + Windows/Ubuntu/Debian 操作系统）、可选 deepProbe 只读协议版本查询、Markdown 报告 / HTML 巡检卡片、资产清单导出、命令行定时巡检）。零 npm 依赖，Node.js 18+。
 
 仓库地址：<https://github.com/eba-boop/dsh-plugin-vuln-hunter>
 
@@ -12,7 +12,7 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
    - `git clone https://github.com/eba-boop/dsh-plugin-vuln-hunter.git`
    - 或在仓库页面 **Code → Download ZIP** 后解压到任意目录（目录路径建议不含空格和中文）
 2. 打开 DeepSeek Harness → 侧栏「插件」→「添加插件」→ 填入插件目录的**绝对路径**（含 `package.json` 和 `index.js` 的那一层）→ 保存并启用。
-3. 可选自检（应输出 30 项全部通过，需要联网访问 OSV / EPSS / KEV / endoflife.date）：
+3. 可选自检（应输出 34 项全部通过，需要联网访问 OSV / EPSS / KEV / endoflife.date）：
    ```bash
    node scripts/selftest.mjs
    ```
@@ -46,7 +46,7 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
   - `apply=true`（需用户明确确认）：先把清单备份为 `<清单>.bak-<时间戳>`，再改写 `package.json` 或 `requirements*.txt` 的版本声明；随后自动复扫并对比漏洞数。
   - `install=true`（仅 npm 且需 `apply=true`）：在清单目录执行 `npm install --no-audit --no-fund`，自动生成/更新 lockfile。
   - 不支持直接修改任何 lockfile（`package-lock.json` / `npm-shrinkwrap.json` / `pnpm-lock.yaml` / `yarn.lock` / `Cargo.lock` / `go.mod` 一律拒绝并给出对应包管理器命令，不会改写或触碰文件）；`install=true` 单独使用会被拒绝。
-- `asset_scan(path, confirm?, output?, history?, webhook?, webhookType?, webhookSecret?, webhookAlways?)`：**授权资产扫描**（非侵入式盘点）。读取授权范围清单 JSON，只扫描清单里登记的目标与端口，做 TCP 连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头与服务横幅识别，自动给出**配置与暴露面风险**（含 `critical` 紧急级别）、**服务指纹 OSV 漏洞核对**与 **endoflife.date 生命周期（EOL）核对**，可选输出 Markdown 报告或**单文件 HTML 巡检卡片**（`output` 以 `.md` 结尾写 Markdown，以 `.html` 结尾写可离线打开的卡片，支持深色模式与打印，无任何外部资源；卡片与报告内嵌最近巡检趋势并展示范围缺口），可选把结果推送到 Webhook：
+- `asset_scan(path, confirm?, output?, history?, webhook?, webhookType?, webhookSecret?, webhookAlways?, includePaths?, legacyTlsProbe?, deepProbe?)`：**授权资产扫描**（非侵入式盘点）。读取授权范围清单 JSON，只扫描清单里登记的目标与端口，做 TCP 连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头与服务横幅识别，自动给出**配置与暴露面风险**（含 `critical` 紧急级别）、**服务指纹 OSV 漏洞核对**与 **endoflife.date 生命周期（EOL）核对**，可选输出 Markdown 报告或**单文件 HTML 巡检卡片**（`output` 以 `.md` 结尾写 Markdown，以 `.html` 结尾写可离线打开的卡片，支持深色模式与打印，无任何外部资源；卡片与报告内嵌最近巡检趋势并展示范围缺口），可选把结果推送到 Webhook：
   - 省略 `confirm`：**dry-run 预检**，校验授权与范围并返回计划，不发起任何网络请求。
   - `confirm` 必须与清单中的 `authorizationRef` 完全一致才会真正发包；不一致直接拒绝，且不发包。
   - 清单必填 `scope`、`authorizedBy`、`authorizationRef`、`validFrom`、`validUntil`、`assets`；公网目标支持两种显式放行方式：资产级 `"allowPublic": true`（最小授权，推荐）或清单级 `"allowPublicTargets": true`（默认 `false`）。
@@ -65,8 +65,12 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
     - 疑似高危服务暴露：仅凭响应头/横幅识别，不发认证或业务命令——VNC 远程桌面（任意端口的 `RFB 003.xxx` 握手横幅，如 16900 等自定义端口也能识别）、Redis（`-ERR/-NOAUTH/-DENIED` 等错误横幅）、MongoDB（原生端口 HTTP 提示横幅）、Docker Remote API（`Server: Docker/...` 或 `Api-Version` 响应头；明文为高风险，TLS 为中风险）、Elasticsearch（`X-Elastic-Product` 响应头）、Memcached（11211 端口 `ERROR` 响应），命中为高风险并给出加固建议。
     - 敏感端口开放：23、445、2375/2376、6379、27017/27018、9200/9300、11211、2181、2379、5984、5601、10250、15672、3306、5432、1433、1521、3389、5900/5901 等，若未能确认服务仅作 `info` 级人工核实提示。
     - **公网目标暴露面上调**（目标地址为公网且已在清单中授权放行时）：已确认的高危暴露服务（VNC/Redis/MongoDB/Docker API/Elasticsearch/Memcached）由 `high` 上调为 `critical`（紧急）；旧 TLS 协议（TLS 1.0/1.1）由 `high` 上调为 `critical`；弱加密套件由 `medium` 上调为 `high`；未确认的敏感端口由 `info` 上调为 `medium`。未授权放行的公网目标不会被扫描，而是以 `scope` 类别的范围缺口风险（`high`）持续告警。
-  - **生命周期（EOL）核对**（`eolChecks` / `eolUnsupported`）：通过公开接口 endoflife.date 判断产品版本是否已停止维护，覆盖 nginx、Apache HTTP Server、PHP、OpenSSL、Docker Engine、Apache Tomcat（同一端口响应头/横幅中出现的多个产品会分别核对，如 `Apache + OpenSSL + PHP`）。版本按最长数字前缀匹配周期（`1.18.0→1.18`、`1.1.1k→1.1.1`、`24.0.7→24.0`）；状态 `eol`（已停止维护）/`eol-soon`（90 天内停止维护）/`supported`/`unknown`（未匹配周期）/`error`（接口失败）；`outdated=true` 表示低于该周期最新补丁版本；EOL 与即将 EOL 会汇总进 `risks`。OpenSSH、OpenResty、Microsoft IIS 未被 endoflife.date 收录，在 `eolUnsupported` 中明确提示未判断（请以发行版/厂商支持周期为准）。单次最多核对 30 个产品指纹；周期数据在系统临时目录缓存 24 小时，接口失败时短时使用过期缓存并在结果中标记错误，不阻断扫描。
-  - **Webhook 通知**（可选，`webhook` + 可选 `webhookType` / `webhookSecret` / `webhookAlways`）：仅在 `confirm` 生效且实际扫描后发送；dry-run 只校验参数不发送。默认仅在有新增开放端口、指纹或状态变化、证书 30 天内到期/已过期、EOL 或即将 EOL、范围缺口、高风险或紧急项时推送，`webhookAlways=true` 时每次扫描都推送（巡检日报）。`webhookType` 默认 `auto`，按域名识别企业微信（`qyapi.weixin.qq.com`）、钉钉（`oapi.dingtalk.com`）、飞书（`open.feishu.cn` / `open.larksuite.com`）机器人，其他地址发通用 JSON；内网或自建机器人可用 `webhookType` 显式指定格式。钉钉与飞书支持“加签”密钥（`webhookSecret`，只用于本地计算签名，不写入任何输出）；企业微信与通用 JSON 不支持加签。推送失败不影响扫描结果与退出码，错误记录在 `notification.error` 并在正文提示；返回字段 `notification = { attempted, sent, type, reasons, error }`，`reasons` 列出本次推送的原因；通用 JSON 新增 `scopeGaps` 字段。实际发送前建议先用测试群验证机器人关键词/加签设置。
+  - **生命周期（EOL）核对**（`eolChecks` / `eolUnsupported` / `eolUnknown`）：通过公开接口 endoflife.date 判断产品版本是否已停止维护，覆盖 30+ 产品：nginx、Apache HTTP Server、PHP、OpenSSL、Docker Engine、Apache Tomcat、Redis、MongoDB、Elasticsearch、Memcached、MySQL、MariaDB、PostgreSQL、RabbitMQ、Kafka、Traefik、HAProxy、Envoy、Consul、Vault、Jenkins、GitLab、Grafana、Prometheus、Node.js、Go、Ruby、.NET、Caddy、Rails、Django、Spring Boot、WordPress、Drupal、Joomla（同一端口多个产品分别核对）。版本按最长数字前缀匹配周期（`1.18.0→1.18`、`1.1.1k→1.1.1`、`24.0.7→24.0`）；状态 `eol` / `eol-soon`（90 天内）/ `supported` / `unknown` / `error`；`outdated=true` 表示低于周期最新补丁；EOL 与即将 EOL 汇总进 `risks`。**本机操作系统 EOL**：清单开启本机监听面归属时，Windows 按 build 在 `latest` 中反查周期（`10.0.19045 → 10-22h2`，再退回 `DisplayVersion`），Linux 支持 Ubuntu/Debian；已 EOL 报 `high`（授权范围含公网/对外服务宿主机时 `critical`），detail 带 ESU 扩展支持日期（如 Windows 10 22H2：`2025-10-14` EOL、ESU 至 `2028-10-10`）。识别到产品但版本拿不到 / 未匹配到周期时写入 `eolUnknown` 而不是沉默；OpenSSH、OpenResty、Microsoft IIS、Java、Exchange 未被 endoflife.date 收录，在 `eolUnsupported` 中明确提示并说明原因。单次最多核对 60 项；周期数据在系统临时目录缓存 24 小时。
+  - **TLS 旧协议三态探测**（`legacyTlsProbe` 默认 `true`，`legacyTlsProbe: false` 可关）：详见下文专节。结果项 `tlsProbe = { negotiated, tls13, tls12, tls11, tls10, ssl3, ssl2, reason }`；`tls10/tls11` 取值 `enabled` / `refused` / `not-probeable` / `indeterminate`，`ssl2/ssl3` 固定 `not-probeable`。仅旧 TLS 可握手的端口标记 `tlsOnly: "legacy"`。`tls10/tls11 = enabled` 各产出一条 `tls` 风险（协商到的旧协议与另一旧版本不重复计），公网目标仍上调为 `critical`。
+  - **本机监听面归属**（清单 `allowLocalSurface: true` 或资产 `localSurface: true`，显式开关）与**漏扫覆盖对比**：详见下文专节。结果顶层新增 `localSurface = { requested, available, source, reason, totals{listeners,all,loopback,specific}, gaps[] }`；开放端口条目可选带 `bind` / `processName` / `service` / `exePath`（仅 `includePaths: true` 时）/ `fileVersion` / `product` / `company`。回环（`127.0.0.1`）监听不再冒充暴露面：非高危服务与敏感端口降为 `info` 并注明「非网络暴露面」；全网卡（`0.0.0.0/::`）的敏感端口内网上调为 `high`（公网 `critical`），detail 附进程/服务（及开启时的路径）。授权清单未覆盖的非回环监听产出 `category: "coverage"`、`level: "medium"` 的「监听面大于授权清单（实际 N 个 / 清单覆盖 M 个）」风险并列入 `localSurface.gaps`（只提示，不自动扫描）。
+  - **deepProbe（默认 `false`）**：仅对已由响应头/横幅确认的 Redis、Memcached、Docker Remote API、Elasticsearch 端口各发一次标准只读版本查询（`Redis INFO server`、`Memcached version`、`Docker API GET /version`、`Elasticsearch GET /`），把结果写入 `probeVersion` 并接入指纹/EOL 链；MongoDB 需要二进制 wire protocol（buildInfo）不做探测并写入 warnings。实际发出的查询记录在顶层 `deepProbes` 数组，同时计入连接预算与 `executedChecks`；不做认证、不发畸形包或攻击载荷。
+  - **指纹归属多信源与原因分类**：指纹文本源按优先级为 本机二进制（`localSurface` 的进程/产品/文件版本）→ `httpServer`（Server / X-Powered-By / Api-Version 等）→ 横幅 → `probeVersion` → `X-Runtime` → `X-Generator` → `X-AspNet*` → 证书主题/签发者；命中的来源回记在 `fingerprintChecks[].attributionSource`。映射表新增 Rails（`railties`，RubyGems）与 Express（`express`，npm，需响应头带版本）。`fingerprintUnmapped` 每条末尾带原因分类：`[no-osv-ecosystem]`、`[version-not-exposed]`、`[no-intel-source]`（专有商业软件/未收录组件，带进程/产品/归一版本）、`[budget-exceeded]`、`[local-binary]`；Windows 系统进程（svchost/services/lsass 等）归为 OS 组件不在未覆盖清单里重复刷屏；`eolUnknown` 记录识别到产品但拿不到版本/未匹配周期的条目。
+  - **Webhook 通知**（可选，`webhook` + 可选 `webhookType` / `webhookSecret` / `webhookAlways`）：仅在 `confirm` 生效且实际扫描后发送；dry-run 只校验参数不发送。默认仅在有新增开放端口、指纹或状态变化、证书 30 天内到期/已过期、EOL 或即将 EOL、范围缺口、高风险或紧急项时推送，`webhookAlways=true` 时每次扫描都推送（巡检日报）。`webhookType` 默认 `auto`，按域名识别企业微信（`qyapi.weixin.qq.com`）、钉钉（`oapi.dingtalk.com`）、飞书（`open.feishu.cn` / `open.larksuite.com`）机器人，其他地址发通用 JSON；内网或自建机器人可用 `webhookType` 显式指定格式。钉钉与飞书支持“加签”密钥（`webhookSecret`，只用于本地计算签名，不写入任何输出）；企业微信与通用 JSON 不支持加签。推送失败不影响扫描结果与退出码，错误记录在 `notification.error` 并在正文提示；返回字段 `notification = { attempted, sent, type, reasons, error }`，`reasons` 列出本次推送的原因；通用 JSON 新增 `scopeGaps` 字段。**隐私：无论是否开启 `includePaths`，Webhook 载荷与 `notification.reasons` 永不包含 `exePath`（推送前会剥离路径，测试有断言）。**实际发送前建议先用测试群验证机器人关键词/加签设置。
 - `asset_inventory(path, output?, format?)`：从授权范围清单与巡检历史快照**导出资产清单**（`csv` 默认 / `json` / `md`），包含资产名称、目标、地址、端口、协议、HTTP 状态、服务指纹、TLS 证书主题与到期、状态、首次发现、最近发现时间。只读取本地文件并写一个导出文件，**不发起任何网络请求**。尚无巡检快照时导出登记资产并标记“未扫描”；公网未授权的范围缺口会以“未扫描（公网未授权）”行列入台账；授权过期仍可导出历史结果，但会给出提醒。CSV 带 UTF-8 BOM，并对以 `= + - @` 开头的单元格做防公式注入处理。
 - `asset_dashboard(path, output?)`：从授权范围清单与本地巡检历史快照生成**单文件离线趋势看板 HTML**（内联 SVG 图表、深色模式、打印友好、无任何外部资源，不发起任何网络请求）：开放端口走势、风险等级堆叠趋势（紧急/高/中/低）、最近一次变化、快照时间线（新增/关闭/变化、EOL、范围缺口、公网目标）、端口生命周期表（首次/最近发现、持续开放/最近新增/最近关闭、出现次数与指纹变化）；如最近一次巡检存在范围缺口或公网目标会显著提示。旧版本（v0.12 及更早）没有 `summary` 的快照会按端口结果兼容统计并标注“早期快照”。`output` 省略时写到授权清单同目录 `<清单名>-dashboard.html`；尚无巡检快照时会提示先执行巡检。至少有一次巡检快照后可用。
 
@@ -126,6 +130,62 @@ DeepSeek Harness 插件：让模型查询 OSV 公开漏洞库，并结合 EPSS �
 ```
 
 放行后该目标会标记 `isPublic: true`，其上的已确认高危暴露服务（VNC/Redis/MongoDB/Docker API/Elasticsearch/Memcached）与旧 TLS 协议会从 `high` 上调为 `critical`（紧急），弱加密套件上调为 `high`，未确认的敏感端口由 `info` 上调为 `medium`。也可在清单级设置 `"allowPublicTargets": true` 放行全部公网目标（风险提示与资产级相同，但授权面更大，不推荐）。
+
+## 本机监听面归属、TLS 旧协议三态探测与 deepProbe
+
+### 本机监听面归属（`allowLocalSurface` / `localSurface`）
+
+默认关闭，必须显式开启（读取宿主进程表与端口扫描是两类不同的权限）。开启后 `asset_scan` 采集本机监听端口 → 进程/服务/文件版本，合并到开放端口条目，并与授权清单做覆盖对比：
+
+```json
+{
+  "scope": "本机暴露面归属（演示）",
+  "authorizedBy": "资产所有者本人",
+  "authorizationRef": "LOCAL-SURFACE-001",
+  "validFrom": "2026-01-01",
+  "validUntil": "2027-12-31",
+  "allowLocalSurface": true,
+  "assets": [
+    { "target": "127.0.0.1", "name": "本机（含监听面归属）", "ports": [8080, 16900] }
+  ]
+}
+```
+
+- 开关：清单级 `"allowLocalSurface": true` 或资产级 `"localSurface": true`（只对开启该开关的目标合并本机进程信息）。
+- 采集方式：Windows 调用自带脚本 `scripts/local-listeners.ps1`（`Get-NetTCPConnection -State Listen` + `Get-Process` + `(Get-Item $path).VersionInfo` + `Win32_Service` 映射，PowerShell 把 JSON 写到临时文件再由插件读取，兼容受限沙箱下子进程 stdout 不可用的情形）；Linux 优先 `ss -H -ltnp`，缺失时用 `/proc/net/tcp*` inode 反查纯 Node 降级；macOS 用 `lsof -nP -iTCP -sTCP:LISTEN`。任何一步失败都只会得到 `localSurface = { available: false, reason: "…" }`，不会中断扫描。
+- 旁路文件模式（采集被沙箱/权限拦截时）：在本机手动执行
+  ```bash
+  # Windows（脚本已带 UTF-8 BOM，兼容 PowerShell 5.1；若执行策略限制可加 -ExecutionPolicy Bypass）
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts/local-listeners.ps1 -OutFile local-listeners.json
+  # Linux / macOS
+  bash scripts/local-listeners.sh local-listeners.json
+  ```
+  然后在授权清单里设置 `"localListenersPath": "local-listeners.json"`（资产级或清单级，相对路径相对于授权清单所在目录）。文件可以是纯监听数组，或 `{ "os": {…}, "listeners": [...] }`（后者还会带上操作系统 EOL 核对）。
+- 监听记录归一化：按端口只保留绑定最宽的一条（`0.0.0.0`/`::` > 具体网卡地址 > `127.*`/`::1`），`bind` 取值 `all` / `specific` / `loopback`；`totals` 给出 去重端口数 / 全网卡 / 回环 / 指定地址 四类计数。示例夹具 `examples/fixtures/local-listeners.json`（本机实测 77 条：全网卡 32 / 回环 43 / 指定地址 2；16900 端口归属 `BarRemoteSrv`，版本 `2018,07,17,1`）。
+- 风险语义：回环端口降级为 `info` 并说明「非网络暴露面」（已知高危暴露服务保留等级并注明）；全网卡敏感端口在现有等级上一档（内网 `high`、公网 `critical`）并附进程/服务；授权清单未覆盖的非回环监听产出 `coverage` 类 `medium` 风险「监听面大于授权清单（实际 N 个 / 清单覆盖 M 个）」，只提示，**不会自动扫描清单外端口**。
+- 隐私：`exePath`（可能含用户名）默认不进入 JSON 结果与文件报告，仅 `includePaths: true` 时带出，且**永不进入 Webhook 载荷与历史快照**；本机文件版本会用于 OSV 未覆盖分类（`no-intel-source` / `local-binary`）与开源组件 EOL（如 `nginx.exe` → nginx）。Windows 系统进程由操作系统 EOL 统一覆盖。
+
+### TLS 旧协议三态探测（为什么不能只靠一次握手）
+
+本机实测（Node 24 / OpenSSL 3.x 与 Node 22 / OpenSSL 3.5 一致）：只设置 `minVersion: 'TLSv1'` 的客户端握手**不会真正提供 TLS 1.0/1.1**，在 OpenSSL 3.x 默认安全级别下这属于空操作；直接锁 `minVersion=maxVersion='TLSv1'` 会报 `ERR_SSL_NO_PROTOCOLS_AVAILABLE`（客户端根本没发出握手）。必须**同时**锁定版本区间并传入 `ciphers: 'ALL:eNULL@SECLEVEL=0'`，客户端才会真正发出旧协议 ClientHello：对只支持 TLS 1.2/1.3 的服务器会收到 `ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION`（`refused`，正面证据）；对启用 TLS 1.0/1.1 的服务器会握手成功（`enabled`）。
+
+`asset_scan` 对每个已确认支持 TLS 的端口额外做 TLS 1.0 / 1.1 两次只读握手（`legacyTlsProbe` 默认 `true`，计入连接预算与 `executedChecks`，预算不足时标 `not-probeable` 并注明原因），结果写入端口条目 `tlsProbe`：
+
+| 观测 | 判定 |
+| --- | --- |
+| 握手成功 | `enabled`（TLS 1.0/1.1 各产出一条 `tls` 风险，公网为 `critical`） |
+| `ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION`（或消息含 `alert protocol version`） | `refused`（服务器明确拒绝，不产生风险） |
+| `ERR_SSL_NO_PROTOCOLS_AVAILABLE` / `ERR_TLS_INVALID_PROTOCOL_VERSION` | `not-probeable`（客户端未提供该协议，不能当成“已禁用”） |
+| 超时 / 连接重置 / 握手前被关闭 / 其它 TLS 错误 | `indeterminate`（未判定） |
+| SSLv2 / SSLv3 | 固定 `not-probeable`（Node/OpenSSL 3.x 无法发起，需外部工具覆盖） |
+
+- `tls12` / `tls13` 仅记录本次正常协商结果（协商到的为 `enabled`，另一个为 `unknown`，不做额外握手）。
+- 只支持旧 TLS 的服务（现代握手失败、只有 TLS 1.0/1.1 可握手）不会再被误判成 `tcp`/横幅：端口记 `protocol: "https"`、`tlsOnly: "legacy"` 并触发旧协议风险。
+- 正常协商得到的 `tlsProtocol` / `tlsCipher` 仍用于弱协议/弱套件判断；`@SECLEVEL=0` 只用于版本探测握手，不用于套件判定，避免把客户端主动降级误读成服务器弱套件。
+
+### deepProbe（只读协议级版本查询，默认关闭）
+
+`deepProbe: true` 时，仅对已由响应头/横幅确认的 Redis（`INFO server` → `redis_version`）、Memcached（`version`）、Docker Remote API（`GET /version` → `ServerVersion`）、Elasticsearch（`GET /` → `version.number`）各发一次标准只读版本查询，结果写入 `probeVersion` 并进入指纹/EOL 链（例如 `Redis 4.0.14` 自动核对 `redis` 生命周期）；MongoDB 需要二进制 wire protocol，不做探测并写入 warnings。实际请求记录在 `deepProbes`，计入连接预算；不做认证、不发畸形包、不做目录爆破。默认 `false` 时除基础 `HEAD /` 外不发送任何协议级请求。
 
 ## 定时巡检、常驻与趋势看板
 
@@ -208,16 +268,16 @@ node bin/vuln-hunter.mjs dashboard examples/authorized-scope.local-demo.json --o
 node bin/vuln-hunter.mjs selftest
 ```
 
-> 如果在项目里用 `npm install github:eba-boop/dsh-plugin-vuln-hunter` 安装，或 `npm link` 本目录，也可以直接用 `vuln-hunter <命令>`；在别的仓库里临时用可写 `npx --yes github:eba-boop/dsh-plugin-vuln-hunter scan package-lock.json --fail-on high`。npm 包只包含运行所需文件（约 9 个文件、130 KB），不含 `examples/` 自检夹具；要跑 `selftest` 请在 `git clone` 的完整仓库目录中执行。
+> 如果在项目里用 `npm install github:eba-boop/dsh-plugin-vuln-hunter` 安装，或 `npm link` 本目录，也可以直接用 `vuln-hunter <命令>`；在别的仓库里临时用可写 `npx --yes github:eba-boop/dsh-plugin-vuln-hunter scan package-lock.json --fail-on high`。npm 包只包含运行所需文件（约 11 个文件、168 KB，含 `scripts/local-listeners.ps1` / `.sh`），不含 `examples/` 自检夹具；要跑 `selftest` 请在 `git clone` 的完整仓库目录中执行。
 
 - `scan <清单|目录>`：`<清单>` 可以是文件，也可以是目录（按 `package-lock.json` → `pnpm-lock.yaml` → `yarn.lock` → `npm-shrinkwrap.json` → `package.json` → `Cargo.lock` → `go.mod` → `requirements.txt` 顺序自动选择）。支持 `package.json`、`package-lock.json` / `npm-shrinkwrap.json`、`pnpm-lock.yaml` / `.yml`（v6/v9）、`yarn.lock`（v1/berry）、`Cargo.lock`、`go.mod`、`requirements*.txt`。`--format text|json|md|sarif` 选输出格式（默认 `text`；`json` 含 `meta`：lockfile 版本、直接/传递/本地包数量、本地包列表、范围声明、改扫提示等），`--output <文件>` 写文件，`--fail-on` 做门禁，`--ignore` / `--no-ignore` 控制忽略清单。
 - `report <清单>`：生成 Markdown 报告（默认写到清单同目录 `vuln-report-时间戳.md`，`--output` 指定路径，需以 `.md` 结尾），支持与 `scan` 相同的 `--fail-on` / `--ignore` / `--no-ignore`。
 - `lookup <生态> <包> <版本>`：单组件查询，`--format text|json`。
 - `fix <清单>`：默认 dry-run；`--apply` 才改写清单（先备份 `.bak-时间戳`）；`--install` 仅 npm 且需配合 `--apply`；`--json` 输出结构化结果。
 - `inventory <授权清单>`：导出资产台账（`csv` 默认 / `json` / `md`），不发起任何网络请求；公网未授权的范围缺口会标记为“未扫描（公网未授权）”。
-- `scope <授权清单>`：只做本地检查，列出可扫描目标与分类（内网/回环、公网已授权、域名）、公网未授权的范围缺口、计划连接数与有效期状态；`--json` 输出结构化结果。
+- `scope <授权清单>`：只做本地检查，列出可扫描目标与分类（内网/回环、公网已授权、域名）、公网未授权的范围缺口、计划连接数（含 TLS 旧协议探测的估算：443/8443/9443 等常见 TLS 端口 +2 次握手；实际执行受 1200 次总预算约束）与有效期状态；`--json` 输出结构化结果。
 - `dashboard <授权清单>`：读取本地历史快照生成单文件离线趋势看板 HTML（`--output` 指定路径，默认 `<清单名>-dashboard.html`）；`--json` 输出结构化结果；不发起任何网络请求。
-- `selftest`：运行 30 项自检（额外参数原样透传给 `scripts/selftest.mjs`）。
+- `selftest`：运行 34 项自检（额外参数原样透传给 `scripts/selftest.mjs`）。
 
 ### 门禁 `--fail-on` 与退出码
 
@@ -242,7 +302,7 @@ node bin/vuln-hunter.mjs selftest
 
 ### 在 GitHub Actions 里做依赖门禁
 
-本仓库的 `.github/workflows/ci.yml` 会自动运行 30 项自检和 CLI 冒烟测试（含 SARIF 生成与门禁退出码断言）；`.github/workflows/security.yml` 额外运行依赖门禁 + Semgrep + Gitleaks + Trivy 并把 SARIF 上传到 Code Scanning（见下节）。在自己的项目里接入示例（把本插件仓库放在 `tools/dsh-plugin-vuln-hunter` 子目录，或用 `npx`）：
+本仓库的 `.github/workflows/ci.yml` 会自动运行 34 项自检和 CLI 冒烟测试（含 SARIF 生成与门禁退出码断言）；`.github/workflows/security.yml` 额外运行依赖门禁 + Semgrep + Gitleaks + Trivy 并把 SARIF 上传到 Code Scanning（见下节）。在自己的项目里接入示例（把本插件仓库放在 `tools/dsh-plugin-vuln-hunter` 子目录，或用 `npx`）：
 
 ```yaml
 name: dependency-gate
@@ -285,8 +345,8 @@ jobs:
 node scripts/selftest.mjs
 ```
 
-共 30 项：7 个工具注册与调用、OSV/EPSS/KEV 真实查询、清单与 lockfile 扫描、报告、修复 dry-run/apply、授权扫描预检/拒绝越界/真实探测、快照对比、资产导出、指纹与 HTML 卡片、配置暴露面风险与 EOL 核对、独立 CLI 与 CI 门禁（SARIF / `--fail-on` / 忽略清单生效与过期恢复）、Webhook 通知（企业微信/钉钉加签/飞书卡片/通用 JSON/dry-run 不推送/失败降级）、范围缺口闭环与公网暴露风险上调（含 VNC 横幅识别）、趋势看板（多快照 SVG 图表/旧快照兼容/卡片内嵌趋势）、常驻巡检循环与系统定时任务预览（`--watch` / `--print-task` / CLI `scope` 与 `dashboard`）、pnpm-lock v9/v6 解析、yarn.lock v1/berry 解析、Cargo.lock 与 go.mod 解析、lockfile 只读增强（引入方/建议命令/覆盖片段）与 `vuln_fix` 对 5 种 lockfile 一律拒绝且不改盘、版本表达语义与同目录 lockfile 提示（[14]）、截断排序与大小写去重。夹具位于 `examples/fixtures/`（`pnpm-v9`、`pnpm-v6`、`yarn-v1`、`yarn-berry`、`cargo`、`go`）。
+共 34 项：7 个工具注册与调用、OSV/EPSS/KEV 真实查询、清单与 lockfile 扫描、报告、修复 dry-run/apply、授权扫描预检/拒绝越界/真实探测、快照对比、资产导出、指纹与 HTML 卡片、配置暴露面风险与 EOL 核对、独立 CLI 与 CI 门禁（SARIF / `--fail-on` / 忽略清单生效与过期恢复）、Webhook 通知（企业微信/钉钉加签/飞书卡片/通用 JSON/dry-run 不推送/失败降级）、范围缺口闭环与公网暴露风险上调（含 VNC 横幅识别）、趋势看板（多快照 SVG 图表/旧快照兼容/卡片内嵌趋势）、常驻巡检循环与系统定时任务预览（`--watch` / `--print-task` / CLI `scope` 与 `dashboard`）、pnpm-lock v9/v6 解析、yarn.lock v1/berry 解析、Cargo.lock 与 go.mod 解析、lockfile 只读增强（引入方/建议命令/覆盖片段）与 `vuln_fix` 对 5 种 lockfile 一律拒绝且不改盘、版本表达语义与同目录 lockfile 提示（[14]）、截断排序与大小写去重、**TLS 旧协议三态探测**（[31]：旧协议服务器 enabled 且 2 条 tls 风险 / 现代服务器 refused / 仅 TLS1.0 标 legacy / NO_PROTOCOLS 归类 not-probeable）、**本机监听面归属与 OS EOL**（[32]：77/32/43/2、16900 BarRemoteSrv、回环降级 info、全网卡敏感端口上调 high、覆盖风险、降级路径、includePaths 与 Webhook 不含 exePath、Windows 10 22H2 已 EOL + ESU）、**指纹归属多信源与 deepProbe**（[33]：Express/Rails/WordPress 多信源与 attributionSource、原因分类、假 Redis INFO → Redis 4.0.14 → EOL、默认关闭不发协议查询）、**EOL 白名单与 OS 周期匹配**（[34]：EOL_RULES 全部 slug 已校验、matchEolCycle 语义回归、Windows build/DisplayVersion 回退）。夹具位于 `examples/fixtures/`（`pnpm-v9`、`pnpm-v6`、`yarn-v1`、`yarn-berry`、`cargo`、`go`、`local-listeners.json`、`legacy-tls/` 自签测试证书）。
 
 ## 边界
 
-除本地查询外，`asset_scan` / `asset-watch.mjs` 配置了 `webhook` 时会向你指定的地址发送一条包含巡检摘要的 HTTP POST（仅在 `confirm` 生效并实际扫描后）；不会向未配置的第三方地址发送数据。只读取本地清单、只查询公开情报（OSV、EPSS、CISA KEV、endoflife.date）；除用户确认后的 `vuln_fix apply`（改写清单、可选 npm install）、`vuln_report` / `asset_scan`（写 .md / .html）、`asset_scan` 历史快照（写 `.vuln-hunter-history/*.json`）、`asset_inventory`（写导出文件）、`asset_dashboard`（写趋势看板 .html）以及 `asset-watch.mjs --install-task/--uninstall-task`（注册/删除当前用户的系统定时任务）外不改动任何文件或系统配置。依赖扫描侧：**零 npm 依赖**，所有 lockfile（npm、pnpm、yarn、Cargo、go.mod）均由内置窄解析器只读解析，不执行 `pnpm` / `yarn` / `cargo` / `go` / `mvn` 等外部包管理器命令；`lockfile` 命中项的 `parents` / `commands` / `overrideTemplate` 仅为只读提示（反查自本地 lockfile 与 OSV 修复版本），不会写入任何文件；`vuln_fix` 仅改写 `package.json` 与 `requirements*.txt`，对任何 lockfile 一律拒绝（磁盘文件 mtime 不变）。`pom.xml` 的父继承 / `${properties}` / BOM `dependencyManagement` 无法在不引入依赖的前提下可靠解析，因此未支持 `pom.xml`、`go.sum`（同一模块多版本哈希行易被误判为多实例）、`composer.lock`、`Gemfile.lock`；`package.json` 的范围声明（`>=` / `>`）按下界查询、`*` / `latest` 等无法定位实际版本的只能跳过，真实安装版本请扫描同目录 lockfile。`asset_scan` 仅对授权范围清单内的目标做非侵入式连通性、响应头与指纹识别，且需要 `confirm` 与授权编号一致才会发包；不扫描范围外目标，不验证或利用漏洞，不发送攻击载荷，不发送认证或业务命令。公网目标默认不扫描，只作为“范围缺口”提示；只有显式 `allowPublic` 放行后才会扫描并按暴露面上调风险等级；该上调是启发式排序，不改变“结果仅代表扫描时间点指纹”的事实，不能替代人工核实或渗透测试。未命中漏洞不代表绝对安全，开放端口也不代表存在漏洞，服务指纹版本可能被改写或与底层组件不一致；配置与暴露面风险基于协商到的 TLS 参数、证书、响应头与横幅自动判断，属于启发式提示，可能受反向代理或认证网关影响；TLS 旧协议检测只反映本次握手协商结果（若服务器仅支持被 OpenSSL 默认策略拒绝的旧协议可能无法完成握手，需人工用 `openssl s_client` 核实）；EOL 数据仅覆盖 endoflife.date 收录的产品，发行版回移补丁与厂商扩展支持需以实际支持策略为准；趋势看板与历史对比仅基于本地快照，最多保留 30 次，早期快照缺少摘要时只统计端口数。
+除本地查询外，`asset_scan` / `asset-watch.mjs` 配置了 `webhook` 时会向你指定的地址发送一条包含巡检摘要的 HTTP POST（仅在 `confirm` 生效并实际扫描后）；不会向未配置的第三方地址发送数据。只读取本地清单、只查询公开情报（OSV、EPSS、CISA KEV、endoflife.date）；除用户确认后的 `vuln_fix apply`（改写清单、可选 npm install）、`vuln_report` / `asset_scan`（写 .md / .html）、`asset_scan` 历史快照（写 `.vuln-hunter-history/*.json`）、`asset_inventory`（写导出文件）、`asset_dashboard`（写趋势看板 .html）以及 `asset-watch.mjs --install-task/--uninstall-task`（注册/删除当前用户的系统定时任务）外不改动任何文件或系统配置。依赖扫描侧：**零 npm 依赖**，所有 lockfile（npm、pnpm、yarn、Cargo、go.mod）均由内置窄解析器只读解析，不执行 `pnpm` / `yarn` / `cargo` / `go` / `mvn` 等外部包管理器命令；`lockfile` 命中项的 `parents` / `commands` / `overrideTemplate` 仅为只读提示（反查自本地 lockfile 与 OSV 修复版本），不会写入任何文件；`vuln_fix` 仅改写 `package.json` 与 `requirements*.txt`，对任何 lockfile 一律拒绝（磁盘文件 mtime 不变）。`pom.xml` 的父继承 / `${properties}` / BOM `dependencyManagement` 无法在不引入依赖的前提下可靠解析，因此未支持 `pom.xml`、`go.sum`（同一模块多版本哈希行易被误判为多实例）、`composer.lock`、`Gemfile.lock`；`package.json` 的范围声明（`>=` / `>`）按下界查询、`*` / `latest` 等无法定位实际版本的只能跳过，真实安装版本请扫描同目录 lockfile。`asset_scan` 仅对授权范围清单内的目标做非侵入式连通性、响应头与指纹识别，且需要 `confirm` 与授权编号一致才会发包；不扫描范围外目标，不验证或利用漏洞，不发送攻击载荷，不发送认证或业务命令。公网目标默认不扫描，只作为“范围缺口”提示；只有显式 `allowPublic` 放行后才会扫描并按暴露面上调风险等级；该上调是启发式排序，不改变“结果仅代表扫描时间点指纹”的事实，不能替代人工核实或渗透测试。未命中漏洞不代表绝对安全，开放端口也不代表存在漏洞，服务指纹版本可能被改写或与底层组件不一致；配置与暴露面风险基于协商到的 TLS 参数、证书、响应头与横幅自动判断，属于启发式提示，可能受反向代理或认证网关影响；TLS 旧协议检测采用逐版本锁定 + `@SECLEVEL=0` 的只读握手三态判断，TLS 1.2/1.3 仅记录本次正常协商结果（另一个版本为 `unknown`）；SSLv2/SSLv3 无法由 Node/OpenSSL 3.x 发起握手，固定标注 `not-probeable`；`not-probeable` 与 `indeterminate` 都表示未判定，不代表已禁用或安全；握手结果受中间设备、SNI 与服务器配置影响，必要时用 `openssl s_client -tls1` 等工具人工复核。EOL 数据仅覆盖 endoflife.date 收录的产品（30+ 产品与 Windows/Ubuntu/Debian 操作系统；OpenSSH/IIS/Java/Exchange 未收录并在 `eolUnsupported` 说明），无法判断的条目进入 `eolUnknown`；发行版回移补丁与厂商扩展支持需以实际支持策略为准；趋势看板与历史对比仅基于本地快照，最多保留 30 次，早期快照缺少摘要时只统计端口数。本机监听面归属（`allowLocalSurface`/`localSurface`）为显式开关：会读取本机监听端口、进程名、服务名与文件版本（`includePaths: true` 才带 `exePath`，且 `exePath` 永不进入 Webhook 载荷与历史快照）；回环监听不计为网络暴露面，清单外监听只作 `coverage` 覆盖提示、不自动扫描。`deepProbe` 默认关闭，开启后只发送各协议的只读版本查询（`Redis INFO server`、`Memcached version`、`Docker GET /version`、`Elasticsearch GET /`），不做认证或协议模糊测试。`scripts/local-listeners.ps1`（Windows）与 `scripts/local-listeners.sh`（Linux/macOS）是仅有的旁路采集脚本，采集失败一律降级为 `localSurface.available=false`。

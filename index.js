@@ -8,15 +8,16 @@
  * - 只做漏洞情报查询，不扫描任何目标、不验证利用。
  */
 
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { createHash, createHmac } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { existsSync } from 'node:fs'
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, readdir, readlink, unlink, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import tls from 'node:tls'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
@@ -2134,6 +2135,16 @@ const ASSET_CONCURRENCY = 8
 const ASSET_TIMEOUT_MS = 1500
 const ASSET_HTTP_TIMEOUT_MS = 1200
 const ASSET_MAX_RESOLVE = 4
+const ASSET_LEGACY_TLS_PROBES = 2
+// 只有锁定版本并显式 SECLEVEL=0 时，OpenSSL 3.x 客户端才会真正发出 TLS 1.0/1.1 握手
+const TLS_LEGACY_CIPHERS = 'ALL:eNULL@SECLEVEL=0'
+const ASSET_DEEP_PROBE_PORTS = new Set([2375, 2376, 6379, 9200, 11211, 27017])
+const ASSET_MAX_DEEP_PROBES = 20
+const LOCAL_LISTENERS_PS1 = fileURLToPath(new URL('./scripts/local-listeners.ps1', import.meta.url))
+
+function isLikelyTlsPort(port) {
+  return TLS_PORTS.has(port) || port === 443 || port === 8443 || port === 9443
+}
 
 function ipv4ToInt(ip) {
   const parts = ip.split('.').map(Number)
@@ -2265,6 +2276,19 @@ export function parseScopeData(data, now = new Date(), options = {}) {
     throw new Error(`当前时间不在授权有效期 ${validFrom} ~ ${validUntil} 内，拒绝执行`)
   }
   const allowPublicTargets = data.allowPublicTargets === true
+  const allowLocalSurface = data.allowLocalSurface === true
+  const scopeListenersPath = String(data.localListenersPath ?? '').trim()
+  const legacyTlsEstimate = options.legacyTlsProbe !== false
+  const deepProbeEstimate = options.deepProbe === true
+  const checkCost = (ports) =>
+    ports.reduce(
+      (sum, port) =>
+        sum +
+        1 +
+        (legacyTlsEstimate && isLikelyTlsPort(port) ? ASSET_LEGACY_TLS_PROBES : 0) +
+        (deepProbeEstimate && ASSET_DEEP_PROBE_PORTS.has(port) ? 1 : 0),
+      0,
+    )
   const rawAssets = Array.isArray(data.assets) ? data.assets : []
   if (rawAssets.length === 0) throw new Error('授权范围里的 assets 为空，没有可扫描目标')
 
@@ -2283,6 +2307,9 @@ export function parseScopeData(data, now = new Date(), options = {}) {
     const ports = normalizeAssetPorts(item.ports)
     // 公网放行支持资产级 allowPublic（最小授权）与清单级 allowPublicTargets 两种方式
     const assetAllowPublic = allowPublicTargets || item.allowPublic === true
+    // 本机监听面归属必须是显式开关：资产级 localSurface 或清单级 allowLocalSurface
+    const assetLocalSurface = allowLocalSurface || item.localSurface === true
+    const assetListenersPath = String(item.localListenersPath ?? scopeListenersPath ?? '').trim()
     const entries = []
     if (target.includes('/')) {
       if (net.isIP(target.split('/')[0]) !== 4) throw new Error(`仅支持 IPv4 CIDR：${target}`)
@@ -2306,14 +2333,34 @@ export function parseScopeData(data, now = new Date(), options = {}) {
           }
           publicCount += 1
           plannedHosts += 1
-          plannedChecks += ports.length
-          assets.push({ name, target, address: entry.address, kind: entry.kind, ports, isPublic: true, allowPublic: true })
+          plannedChecks += checkCost(ports)
+          assets.push({
+            name,
+            target,
+            address: entry.address,
+            kind: entry.kind,
+            ports,
+            isPublic: true,
+            allowPublic: true,
+            localSurface: assetLocalSurface,
+            localListenersPath: assetListenersPath,
+          })
           continue
         }
       }
       plannedHosts += 1
-      plannedChecks += ports.length
-      assets.push({ name, target, address: entry.address, kind: entry.kind, ports, isPublic: false, allowPublic: assetAllowPublic })
+      plannedChecks += checkCost(ports)
+      assets.push({
+        name,
+        target,
+        address: entry.address,
+        kind: entry.kind,
+        ports,
+        isPublic: false,
+        allowPublic: assetAllowPublic,
+        localSurface: assetLocalSurface,
+        localListenersPath: assetListenersPath,
+      })
     }
   }
   if (plannedHosts > ASSET_MAX_HOSTS) {
@@ -2336,6 +2383,12 @@ export function parseScopeData(data, now = new Date(), options = {}) {
       `范围缺口：${scopeGaps.length} 个公网地址目标未授权未扫描（${preview}${scopeGaps.length > 4 ? ' 等' : ''}）；确认授权后在该资产上设置 "allowPublic": true 或清单级 "allowPublicTargets": true 并重新扫描`,
     )
   }
+  const localSurfaceRequested = assets.some((asset) => asset.localSurface === true)
+  if (localSurfaceRequested && options.forScan === true) {
+    warnings.push(
+      '已启用本机监听面归属（localSurface）：会读取本机监听端口与进程信息，用于端口→进程归属与漏扫覆盖对比；不会扫描清单外的端口',
+    )
+  }
   return {
     scope,
     authorizedBy,
@@ -2343,6 +2396,11 @@ export function parseScopeData(data, now = new Date(), options = {}) {
     validFrom,
     validUntil,
     allowPublicTargets,
+    allowLocalSurface,
+    localSurfaceRequested,
+    localListenersPath: scopeListenersPath,
+    legacyTlsProbe: legacyTlsEstimate,
+    deepProbe: deepProbeEstimate,
     assets,
     scopeGaps,
     warnings,
@@ -2391,6 +2449,10 @@ function parseHttpHead(buffer) {
     status: statusMatch ? Number(statusMatch[2]) : 0,
     server: headers.server ?? '',
     poweredBy: headers['x-powered-by'] ?? '',
+    runtime: headers['x-runtime'] ?? '',
+    generator: headers['x-generator'] ?? '',
+    aspNet: [headers['x-aspnetmvc-version'], headers['x-aspnet-version']].filter(Boolean).join(' / '),
+    jenkins: headers['x-jenkins'] ?? '',
     headers: {
       hsts: headers['strict-transport-security'] ?? '',
       csp: headers['content-security-policy'] ?? '',
@@ -2406,7 +2468,7 @@ function parseHttpHead(buffer) {
 }
 
 /** 建立一个连接并发送 HEAD /，取回 TLS 证书、HTTP 响应头，非 HTTP 服务则取首行横幅。sni 为域名目标的原始主机名。 */
-function httpFingerprint(host, port, useTls, sni = '') {
+function httpFingerprint(host, port, useTls, sni = '', tlsOverrides = null) {
   return new Promise((resolvePromise) => {
     let settled = false
     let connected = false
@@ -2420,6 +2482,7 @@ function httpFingerprint(host, port, useTls, sni = '') {
       servername: sni && net.isIP(sni) !== 4 && net.isIP(sni) !== 6 ? sni : undefined,
       rejectUnauthorized: false,
       minVersion: 'TLSv1',
+      ...(tlsOverrides || {}),
     }) : net.connect({ host, port })
     const finish = (value) => {
       if (settled) return
@@ -2482,16 +2545,275 @@ function httpFingerprint(host, port, useTls, sni = '') {
   })
 }
 
-async function probePort(host, port, sni = '') {
+/** 把 TLS 版本探测的原始错误归类为三态 + not-probeable（用于把“客户端未提供协议”与“服务器明确拒绝”区分开）。 */
+export function classifyTlsProbeError(error) {
+  const code = String(error?.code ?? '')
+  const message = String(error?.message ?? error ?? '')
+  if (code === 'ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION' || /alert protocol version/i.test(message)) return 'refused'
+  if (code === 'ERR_SSL_NO_PROTOCOLS_AVAILABLE' || /no protocols available/i.test(message)) return 'not-probeable'
+  if (code === 'ERR_TLS_INVALID_PROTOCOL_VERSION' || /invalid protocol version/i.test(message)) return 'not-probeable'
+  return 'indeterminate'
+}
+
+function probeSingleTlsVersion(host, port, sni, version) {
+  return new Promise((resolvePromise) => {
+    let settled = false
+    let socket = null
+    const finish = (state, reason = '') => {
+      if (settled) return
+      settled = true
+      try {
+        socket?.destroy()
+      } catch {
+        // ignore
+      }
+      resolvePromise({ state, reason })
+    }
+    try {
+      socket = tls.connect({
+        host,
+        port,
+        servername: sni && net.isIP(sni) !== 4 && net.isIP(sni) !== 6 ? sni : undefined,
+        rejectUnauthorized: false,
+        minVersion: version,
+        maxVersion: version,
+        ciphers: TLS_LEGACY_CIPHERS,
+      })
+    } catch (error) {
+      finish(classifyTlsProbeError(error), String(error?.code || error?.message || error))
+      return
+    }
+    socket.setTimeout(ASSET_HTTP_TIMEOUT_MS)
+    socket.once('secureConnect', () => finish('enabled', ''))
+    socket.once('timeout', () => finish('indeterminate', '连接超时'))
+    socket.once('close', () => finish('indeterminate', '连接在握手完成前被关闭'))
+    socket.once('error', (error) => {
+      finish(classifyTlsProbeError(error), String(error?.code || error?.message || error))
+    })
+  })
+}
+
+/**
+ * 对已确认支持 TLS 的端口做逐版本三态探测（TLS 1.0 / 1.1 各一次锁定版本的只读握手）。
+ * - enabled：服务器接受该版本握手
+ * - refused：服务器明确回 protocol_version 告警（正面证据）
+ * - not-probeable：客户端未提供该协议（ERR_SSL_NO_PROTOCOLS_AVAILABLE / 版本字符串无效 / 预算不足 / 被开关关闭）
+ * - indeterminate：超时、连接重置或其他无法判定的错误
+ * SSLv2 / SSLv3 Node 与 OpenSSL 3.x 无法发起握手，固定如实标注 not-probeable（不代表安全）。
+ */
+export async function probeTlsVersions(host, port, sni = '', options = {}) {
+  const negotiated = String(options.negotiated || '')
+  const result = {
+    negotiated,
+    tls13: negotiated === 'TLSv1.3' ? 'enabled' : 'unknown',
+    tls12: negotiated === 'TLSv1.2' ? 'enabled' : 'unknown',
+    tls11: 'not-probeable',
+    tls10: 'not-probeable',
+    ssl3: 'not-probeable',
+    ssl2: 'not-probeable',
+    reason: '',
+  }
+  if (options.enabled === false) {
+    result.reason = '未启用旧协议探测（legacyTlsProbe=false）'
+    return result
+  }
+  const reasons = []
+  for (const [field, version, label] of [
+    ['tls11', 'TLSv1.1', 'TLS 1.1'],
+    ['tls10', 'TLSv1', 'TLS 1.0'],
+  ]) {
+    if (options.takeProbe && !options.takeProbe()) {
+      result[field] = 'not-probeable'
+      reasons.push(`${label}: 连接预算不足，未探测`)
+      continue
+    }
+    options.onExtraCheck?.()
+    const probe = await probeSingleTlsVersion(host, port, sni, version)
+    result[field] = probe.state
+    if ((probe.state === 'indeterminate' || probe.state === 'not-probeable') && probe.reason) {
+      reasons.push(`${label}: ${probe.reason}`)
+    }
+  }
+  result.reason = reasons.join('；')
+  return result
+}
+
+/** 尝试用锁定的旧协议（TLS 1.1 / TLS 1.0）+ SECLEVEL=0 握手，识别只肯说旧 TLS 的服务。 */
+async function legacyTlsFingerprint(host, port, sni, options = {}) {
+  for (const version of ['TLSv1.1', 'TLSv1']) {
+    if (options.takeProbe && !options.takeProbe()) return null
+    options.onExtraCheck?.()
+    const finger = await httpFingerprint(host, port, true, sni, {
+      minVersion: version,
+      maxVersion: version,
+      ciphers: TLS_LEGACY_CIPHERS,
+    })
+    if (finger && finger.tls) return { finger, version }
+  }
+  return null
+}
+
+/** 底层只读收发：建立一次连接、发送一个标准请求并读取有限响应（有上限、有超时）。 */
+function probeExchange(host, port, useTls, sni, payload, timeoutMs = ASSET_HTTP_TIMEOUT_MS) {
+  return new Promise((resolvePromise) => {
+    let settled = false
+    const chunks = []
+    let socket
+    try {
+      // 只做只读版本查询，不校验证书链
+      // nosemgrep: problem-based-packs.insecure-transport.js-node.bypass-tls-verification.bypass-tls-verification
+      socket = useTls
+        ? tls.connect({
+            host,
+            port,
+            servername: sni && net.isIP(sni) !== 4 && net.isIP(sni) !== 6 ? sni : undefined,
+            rejectUnauthorized: false,
+            minVersion: 'TLSv1.2',
+          })
+        : net.connect({ host, port })
+    } catch {
+      resolvePromise('')
+      return
+    }
+    const finish = () => {
+      if (settled) return
+      settled = true
+      try {
+        socket.destroy()
+      } catch {
+        // ignore
+      }
+      resolvePromise(Buffer.concat(chunks).toString('utf8'))
+    }
+    socket.setTimeout(timeoutMs)
+    socket.once(useTls ? 'secureConnect' : 'connect', () => {
+      try {
+        socket.write(payload)
+      } catch {
+        finish()
+      }
+    })
+    socket.on('data', (chunk) => {
+      chunks.push(chunk)
+      if (Buffer.concat(chunks).length >= 8192) finish()
+    })
+    socket.once('timeout', finish)
+    socket.once('error', finish)
+    socket.once('close', finish)
+  })
+}
+
+async function httpExchangeBody(host, port, useTls, sni, path) {
+  const hostName = sni || host
+  const hostHeader = net.isIP(hostName) === 6 ? `[${hostName}]` : hostName
+  const portPart = port === 80 || port === 443 ? '' : `:${port}`
+  const raw = await probeExchange(
+    host,
+    port,
+    useTls,
+    sni,
+    `GET ${path} HTTP/1.1\r\nHost: ${hostHeader}${portPart}\r\nAccept: application/json\r\nUser-Agent: dsh-vuln-hunter-asset-inventory/0.7\r\nConnection: close\r\n\r\n`,
+    ASSET_HTTP_TIMEOUT_MS,
+  )
+  const idx = raw.indexOf('\r\n\r\n')
+  return idx >= 0 ? raw.slice(idx + 4) : raw
+}
+
+/**
+ * 通道 2：协议级只读版本查询（默认关闭，需 deepProbe=true）。
+ * 复用 detectExposedService 的服务识别结论，只发各协议的标准版本查询请求，不做认证、不发送攻击载荷。
+ */
+async function runDeepProbe(entry, host, port, sni, options) {
+  const exposed = detectExposedService(entry)
+  const serviceName = exposed?.service || ''
+  let probe = null
+  if (/Elasticsearch/i.test(serviceName) || /X-Elastic-Product:\s*Elasticsearch/i.test(entry.httpServer || '')) {
+    probe = {
+      kind: 'Elasticsearch GET /',
+      run: async () => {
+        const body = await httpExchangeBody(host, port, entry.protocol === 'https', sni, '/')
+        try {
+          const data = JSON.parse(body)
+          const version = String(data?.version?.number ?? '').trim()
+          if (/^\d+\.\d+/.test(version)) return { version, text: `Elasticsearch ${version}` }
+        } catch {
+          // 非 JSON 响应视为未取得版本
+        }
+        return null
+      },
+    }
+  } else if (/Docker/i.test(serviceName)) {
+    probe = {
+      kind: 'Docker API GET /version',
+      run: async () => {
+        const body = await httpExchangeBody(host, port, entry.protocol === 'https', sni, '/version')
+        try {
+          const data = JSON.parse(body)
+          const version = String(data?.ServerVersion ?? '').trim()
+          if (/^\d+\.\d+/.test(version)) return { version, text: `Docker Engine ${version}` }
+        } catch {
+          // 非 JSON 响应视为未取得版本
+        }
+        return null
+      },
+    }
+  } else if (/Redis/i.test(serviceName)) {
+    probe = {
+      kind: 'Redis INFO server',
+      run: async () => {
+        const body = await probeExchange(host, port, entry.protocol === 'https', sni, 'INFO server\r\n')
+        const match = /redis_version:([0-9][0-9A-Za-z.-]*)/.exec(body)
+        if (match) return { version: match[1], text: `Redis ${match[1]}` }
+        return null
+      },
+    }
+  } else if (/Memcached/i.test(serviceName)) {
+    probe = {
+      kind: 'Memcached version',
+      run: async () => {
+        const body = await probeExchange(host, port, entry.protocol === 'https', sni, 'version\r\n')
+        const match = /VERSION\s+([0-9][0-9A-Za-z.-]*)/.exec(body)
+        if (match) return { version: match[1], text: `Memcached ${match[1]}` }
+        return null
+      },
+    }
+  } else if (/MongoDB/i.test(serviceName)) {
+    return { note: 'MongoDB 版本查询需要二进制 wire protocol（buildInfo），本工具不做协议级探测，保持未探测' }
+  }
+  if (!probe) return null
+  if (options.takeProbe && !options.takeProbe()) {
+    return { note: `${probe.kind}：连接预算不足，未探测` }
+  }
+  options.onExtraCheck?.()
+  let result = null
+  try {
+    result = await probe.run()
+  } catch {
+    result = null
+  }
+  return { probe, result, usage: `${host}:${port} ${probe.kind}` }
+}
+
+async function probePort(host, port, sni = '', options = {}) {
   const tcp = await tcpConnect(host, port, ASSET_TIMEOUT_MS)
   if (!tcp.ok) return { open: false }
   const preferTls = TLS_PORTS.has(port)
   let finger = null
+  let tlsOnly = ''
   if (preferTls) finger = await httpFingerprint(host, port, true, sni)
   if (!finger) finger = await httpFingerprint(host, port, false, sni)
   if (!preferTls && finger && !finger.http && !finger.banner) {
     const tlsTry = await httpFingerprint(host, port, true, sni)
     if (tlsTry && tlsTry.tls) finger = tlsTry
+  }
+  // 只支持 TLS 1.0/1.1 的服务：OpenSSL 3 的默认握手不会提供旧协议，需单独锁版本探测，避免被误判成 tcp/横幅
+  const noTlsSignal = !finger?.tls && !finger?.http && (!finger?.banner || String(finger.banner).length < 4)
+  if (noTlsSignal) {
+    const legacy = await legacyTlsFingerprint(host, port, sni, options)
+    if (legacy) {
+      finger = legacy.finger
+      tlsOnly = 'legacy'
+    }
   }
   const tlsInfo = finger?.tls ?? null
   const http = finger?.http ?? null
@@ -2506,22 +2828,609 @@ async function probePort(host, port, sni = '') {
         .filter(Boolean)
         .join(' / ')
     : ''
-  return {
-    open: true,
-    entry: {
+  const entry = {
+    port,
+    protocol: tlsInfo ? 'https' : http ? 'http' : banner ? 'banner' : 'tcp',
+    httpStatus: http ? http.status : 0,
+    httpServer: serverText,
+    tlsSubject: tlsInfo ? tlsInfo.subject : '',
+    tlsIssuer: tlsInfo ? tlsInfo.issuer : '',
+    tlsValidTo: tlsInfo ? tlsInfo.validTo : '',
+    tlsDaysLeft: tlsInfo ? tlsInfo.daysLeft : 0,
+    tlsProtocol: tlsInfo ? tlsInfo.protocol || '' : '',
+    tlsCipher: tlsInfo ? tlsInfo.cipher || '' : '',
+    missingSecurityHeaders: computeMissingSecurityHeaders(http, Boolean(tlsInfo)),
+    banner: banner.slice(0, 120),
+  }
+  if (tlsInfo) {
+    entry.tlsProbe = await probeTlsVersions(host, port, sni, {
+      negotiated: tlsInfo.protocol || '',
+      enabled: options.legacyTlsProbe !== false,
+      takeProbe: options.takeProbe,
+      onExtraCheck: options.onExtraCheck,
+    })
+    if (tlsOnly) entry.tlsOnly = 'legacy'
+  }
+  if (http) {
+    if (http.runtime) entry.httpRuntime = String(http.runtime).slice(0, 160)
+    if (http.generator) entry.httpGenerator = String(http.generator).slice(0, 160)
+    if (http.aspNet) entry.httpAspNet = String(http.aspNet).slice(0, 160)
+    if (http.jenkins) entry.httpJenkins = String(http.jenkins).slice(0, 160)
+  }
+  if (options.deepProbe === true) {
+    const deep = await runDeepProbe(entry, host, port, sni, options)
+    if (deep?.usage) {
+      if (deep.result?.text) entry.probeVersion = deep.result.text
+      options.onDeepProbe?.(deep.usage + (deep.result?.text ? ` → ${deep.result.text}` : ' → 未取得版本'))
+    }
+    if (deep?.note) options.onDeepProbeNote?.(deep.note)
+  }
+  return { open: true, entry }
+}
+
+// ---------- 本机监听面归属（端口 → 进程）与操作系统识别 ----------
+
+const LOCAL_BIND_RANK = { all: 3, specific: 2, loopback: 1, unknown: 0 }
+
+/** Windows FileVersion 可能是 `2017,09,25,3` 或带 `(WinBuild…)` 后缀，统一归一为点分数字串。 */
+export function normalizeFileVersion(raw) {
+  let text = String(raw ?? '').trim()
+  if (!text) return ''
+  text = text.replace(/\([^)]*\)/g, ' ').trim()
+  text = text.replace(/,/g, '.').replace(/\s+/g, '.')
+  text = text.replace(/\.{2,}/g, '.').replace(/^\.+|\.+$/g, '')
+  return text
+}
+
+/**
+ * 归一化监听端口列表：同一端口只保留绑定最宽的一条（0.0.0.0 / :: > 具体地址 > 127.* / ::1）。
+ * 返回 { totals, byPort: Map<port, listener> }；totals.listeners 为去重后的端口数。
+ */
+export function summarizeLocalListeners(listeners) {
+  const byPort = new Map()
+  for (const raw of Array.isArray(listeners) ? listeners : []) {
+    if (!raw || typeof raw !== 'object') continue
+    const port = Number(raw.port)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) continue
+    const address = String(raw.address ?? '').trim()
+    let bind = ['all', 'specific', 'loopback'].includes(raw.bind) ? raw.bind : ''
+    if (!bind) {
+      if (address === '0.0.0.0' || address === '::' || address === '[::]' || address === '*') bind = 'all'
+      else if (address.startsWith('127.') || address === '::1' || address === '[::1]') bind = 'loopback'
+      else bind = address ? 'specific' : 'unknown'
+    }
+    const entry = {
       port,
-      protocol: tlsInfo ? 'https' : http ? 'http' : banner ? 'banner' : 'tcp',
-      httpStatus: http ? http.status : 0,
-      httpServer: serverText,
-      tlsSubject: tlsInfo ? tlsInfo.subject : '',
-      tlsIssuer: tlsInfo ? tlsInfo.issuer : '',
-      tlsValidTo: tlsInfo ? tlsInfo.validTo : '',
-      tlsDaysLeft: tlsInfo ? tlsInfo.daysLeft : 0,
-      tlsProtocol: tlsInfo ? tlsInfo.protocol || '' : '',
-      tlsCipher: tlsInfo ? tlsInfo.cipher || '' : '',
-      missingSecurityHeaders: computeMissingSecurityHeaders(http, Boolean(tlsInfo)),
-      banner: banner.slice(0, 120),
+      address,
+      bind,
+      pid: Number(raw.pid) || 0,
+      processName: String(raw.processName ?? '').trim(),
+      service: String(raw.service ?? '').trim(),
+      exePath: String(raw.exePath ?? '').trim(),
+      fileVersion: String(raw.fileVersion ?? '').trim(),
+      product: String(raw.product ?? '').trim(),
+      company: String(raw.company ?? '').trim(),
+    }
+    const existing = byPort.get(port)
+    if (!existing || (LOCAL_BIND_RANK[bind] ?? 0) > (LOCAL_BIND_RANK[existing.bind] ?? 0)) byPort.set(port, entry)
+  }
+  const totals = { listeners: byPort.size, all: 0, loopback: 0, specific: 0 }
+  for (const item of byPort.values()) {
+    if (item.bind === 'all') totals.all += 1
+    else if (item.bind === 'loopback') totals.loopback += 1
+    else if (item.bind === 'specific') totals.specific += 1
+  }
+  return { totals, byPort }
+}
+
+export function normalizeOsInfo(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const version = String(raw.version ?? '').trim()
+  const build = String(raw.build ?? '').trim() || version.split('.')[2] || ''
+  const displayVersion = String(raw.displayVersion ?? '').trim()
+  const caption = String(raw.caption ?? '').trim()
+  const name = String(raw.name ?? '').trim() || caption
+  let family = String(raw.family ?? '').trim().toLowerCase()
+  const id = String(raw.id ?? '').trim().toLowerCase()
+  if (!family) {
+    if (/windows/i.test(name) || /^\d+\.\d+\.\d+/.test(version)) family = 'windows'
+    else if (id) family = 'linux'
+    else if (/darwin|mac/i.test(name)) family = 'darwin'
+  }
+  const parts = [name || family, displayVersion, version ? `（${version}）` : ''].filter(Boolean)
+  return { family, id, name, version, build, displayVersion, label: parts.join(' ').replace(/\s+（/, '（') || '未知操作系统' }
+}
+
+/** Windows 按 build 在 latest 中反查周期（10.0.19045 → 10-22h2），再退 DisplayVersion；Linux 按版本号归一匹配。 */
+export function matchOsEolCycle(slug, cycles, osInfo) {
+  const os = normalizeOsInfo(osInfo)
+  if (!os || !Array.isArray(cycles)) return null
+  if (slug === 'windows') {
+    const build = os.build || os.version.split('.')[2] || ''
+    let hit = null
+    if (build) {
+      hit =
+        cycles.find(
+          (cycle) =>
+            String(cycle.latest ?? '') === `10.0.${build}` || String(cycle.latest ?? '').startsWith(`10.0.${build}.`),
+        ) ?? null
+    }
+    if (!hit && os.displayVersion) {
+      const wanted = `10-${os.displayVersion.toLowerCase()}`
+      hit = cycles.find((cycle) => String(cycle.cycle).toLowerCase() === wanted) ?? null
+    }
+    if (!hit && os.version) hit = cycles.find((cycle) => String(cycle.latest ?? '') === os.version) ?? null
+    return hit
+  }
+  const norm = (value) =>
+    String(value ?? '')
+      .trim()
+      .replace(/^v/i, '')
+      .split('.')
+      .map((part) => String(Number(part)))
+      .join('.')
+  const target = norm(os.version)
+  if (!target) return null
+  return (
+    cycles.find((cycle) => norm(cycle.cycle) === target) ??
+    cycles.find((cycle) => target.startsWith(`${norm(cycle.cycle)}.`)) ??
+    null
+  )
+}
+
+function runSpawnIgnored(cmd, args, timeoutMs) {
+  return new Promise((resolvePromise) => {
+    let settled = false
+    let child = null
+    try {
+      child = spawn(cmd, args, { stdio: 'ignore', windowsHide: true })
+    } catch (error) {
+      resolvePromise({ ok: false, error: error?.code || error?.message || String(error) })
+      return
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        child.kill()
+      } catch {
+        // ignore
+      }
+      resolvePromise({ ok: false, error: '采集超时' })
+    }, timeoutMs)
+    child.once('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolvePromise({ ok: false, error: error?.code || error?.message || String(error) })
+    })
+    child.once('exit', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolvePromise({ ok: code === 0, error: code === 0 ? '' : `退出码 ${code}` })
+    })
+  })
+}
+
+async function readJsonFileLenient(file) {
+  const raw = await readFile(file, 'utf8')
+  return JSON.parse(raw.replace(/^\uFEFF/, ''))
+}
+
+function localTempFile() {
+  return join(tmpdir(), `vuln-hunter-listeners-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`)
+}
+
+/**
+ * Windows：调用 PowerShell 采集监听面。受沙箱限制时子进程管道 stdout 可能 EPERM，
+ * 因此让 PowerShell 把 JSON 写到临时文件（stdio 忽略），Node 只等退出码后读文件。
+ */
+async function collectWindowsLocalSurface() {
+  if (!existsSync(LOCAL_LISTENERS_PS1)) return { ok: false, error: `缺少本机监听面采集脚本：${LOCAL_LISTENERS_PS1}` }
+  const outFile = localTempFile()
+  try {
+    const run = await runSpawnIgnored(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', LOCAL_LISTENERS_PS1, '-OutFile', outFile],
+      15000,
+    )
+    if (!run.ok) return { ok: false, error: `PowerShell 采集失败：${run.error || '未知错误'}` }
+    let data
+    try {
+      data = await readJsonFileLenient(outFile)
+    } catch (error) {
+      return { ok: false, error: `读取 PowerShell 输出失败：${error?.code || error?.message || error}` }
+    }
+    if (Array.isArray(data)) return { ok: true, os: null, listeners: data }
+    if (data && typeof data === 'object' && Array.isArray(data.listeners)) {
+      return { ok: true, os: data.os ?? null, listeners: data.listeners }
+    }
+    return { ok: false, error: 'PowerShell 输出格式无法识别' }
+  } finally {
+    unlink(outFile).catch(() => {})
+  }
+}
+
+/** Linux：优先 `ss -H -ltnp`；没有 ss 或失败时用 /proc/net/tcp* + /proc/<pid>/fd 纯 Node 反查。 */
+async function collectProcNetListeners() {
+  const inodeToEntries = new Map()
+  for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    let text = ''
+    try {
+      text = await readFile(file, 'utf8')
+    } catch {
+      continue
+    }
+    for (const line of text.split(/\r?\n/).slice(1)) {
+      const parts = line.trim().split(/\s+/)
+      if (parts.length < 10 || parts[3] !== '0A') continue
+      const [addrHex, portHex] = String(parts[1]).split(':')
+      const port = parseInt(portHex, 16)
+      if (!port) continue
+      const address = file.endsWith('tcp6')
+        ? addrHex === '0'.repeat(32)
+          ? '::'
+          : /^0{24}01000000$/i.test(addrHex)
+            ? '::1'
+            : 'ipv6-specific'
+        : [6, 4, 2, 0].map((shift) => parseInt(addrHex.slice(shift, shift + 2), 16)).join('.')
+      const list = inodeToEntries.get(parts[9]) ?? []
+      list.push({ port, address })
+      inodeToEntries.set(parts[9], list)
+    }
+  }
+  if (inodeToEntries.size === 0) return []
+  let pids = []
+  try {
+    pids = (await readdir('/proc')).filter((name) => /^\d+$/.test(name))
+  } catch {
+    return []
+  }
+  const owners = new Map()
+  for (const pid of pids) {
+    let fds = []
+    try {
+      fds = await readdir(`/proc/${pid}/fd`)
+    } catch {
+      continue
+    }
+    for (const fd of fds) {
+      let link = ''
+      try {
+        link = await readlink(`/proc/${pid}/fd/${fd}`)
+      } catch {
+        continue
+      }
+      const match = /^socket:\[(\d+)\]$/.exec(link)
+      if (match && inodeToEntries.has(match[1]) && !owners.has(match[1])) {
+        let comm = ''
+        try {
+          comm = (await readFile(`/proc/${pid}/comm`, 'utf8')).trim()
+        } catch {
+          // 读不到进程名时记为 unknown
+        }
+        owners.set(match[1], { pid: Number(pid), processName: comm || 'unknown' })
+      }
+    }
+  }
+  const listeners = []
+  for (const [inode, entries] of inodeToEntries) {
+    const owner = owners.get(inode) ?? { pid: 0, processName: 'unknown' }
+    for (const entry of entries) listeners.push({ ...entry, ...owner })
+  }
+  return listeners
+}
+
+async function collectLinuxLocalSurface() {
+  let os = null
+  try {
+    const text = await readFile('/etc/os-release', 'utf8')
+    const get = (key) => {
+      const match = new RegExp(`^${key}=(.*)$`, 'm').exec(text)
+      return match ? match[1].trim().replace(/^["']|["']$/g, '') : ''
+    }
+    os = { family: 'linux', id: get('ID'), name: get('NAME') || get('PRETTY_NAME'), version: get('VERSION_ID') }
+  } catch {
+    os = null
+  }
+  try {
+    const { stdout } = await execFileAsync('ss', ['-H', '-ltnp'], { timeout: 8000, maxBuffer: 1024 * 1024 })
+    const listeners = []
+    for (const line of String(stdout).split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      const tokens = trimmed.split(/\s+/)
+      const local = tokens[3] || ''
+      const idx = local.lastIndexOf(':')
+      if (idx <= 0) continue
+      const port = Number(local.slice(idx + 1))
+      if (!port) continue
+      const hostPart = local.slice(0, idx).replace(/^\[|\]$/g, '').replace(/%\S+$/, '')
+      const rest = tokens.slice(5).join(' ')
+      const pm = /users:\(\("([^"]+)",pid=(\d+)/.exec(rest)
+      listeners.push({
+        port,
+        address: hostPart === '*' ? '0.0.0.0' : hostPart,
+        pid: pm ? Number(pm[2]) : 0,
+        processName: pm ? pm[1] : 'unknown',
+      })
+    }
+    if (listeners.length > 0) return { ok: true, os, listeners }
+  } catch {
+    // ss 不可用或失败，继续尝试 /proc 反查
+  }
+  try {
+    const listeners = await collectProcNetListeners()
+    if (listeners.length > 0) return { ok: true, os, listeners }
+  } catch {
+    // ignore
+  }
+  return { ok: false, error: '未采集到监听端口：ss 与 /proc 反查均不可用或没有权限' }
+}
+
+async function collectDarwinLocalSurface() {
+  try {
+    const { stdout } = await execFileAsync('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN'], {
+      timeout: 8000,
+      maxBuffer: 1024 * 1024,
+    })
+    const listeners = []
+    for (const line of String(stdout).split(/\r?\n/).slice(1)) {
+      const tokens = line.trim().split(/\s+/)
+      if (tokens.length < 9) continue
+      const name = tokens[tokens.length - 1]
+      const idx = name.lastIndexOf(':')
+      if (idx <= 0) continue
+      const port = Number(name.slice(idx + 1))
+      if (!port) continue
+      const hostPart = name.slice(0, idx)
+      listeners.push({
+        port,
+        address: hostPart === '*' ? '0.0.0.0' : hostPart,
+        pid: Number(tokens[1]) || 0,
+        processName: tokens[0] || 'unknown',
+      })
+    }
+    return { ok: true, os: null, listeners }
+  } catch (error) {
+    return { ok: false, error: `lsof 采集失败：${error?.code || error?.message || error}` }
+  }
+}
+
+/** 采集本机监听面：显式文件优先，否则按平台采集；任何失败都降级为 unavailable，不抛错。 */
+async function collectLocalSurface(options = {}) {
+  const requested = options.requested === true
+  const zeroTotals = () => ({ listeners: 0, all: 0, loopback: 0, specific: 0 })
+  if (!requested) {
+    return {
+      output: {
+        requested: false,
+        available: false,
+        source: 'none',
+        reason: '未启用本机监听面归属（清单需设置 allowLocalSurface 或资产设置 localSurface）',
+        totals: zeroTotals(),
+        gaps: [],
+      },
+      byPort: null,
+      os: null,
+    }
+  }
+  const explicitPath = String(options.localListenersPath ?? '').trim()
+  let data = null
+  let source = ''
+  let reason = ''
+  if (explicitPath) {
+    const file = resolve(explicitPath)
+    try {
+      const parsed = await readJsonFileLenient(file)
+      if (Array.isArray(parsed)) data = { listeners: parsed, os: null }
+      else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.listeners)) {
+        data = { listeners: parsed.listeners, os: parsed.os ?? null }
+      } else reason = `监听面文件格式无法识别（需要数组或 {os, listeners}）：${file}`
+      source = 'file'
+    } catch (error) {
+      reason = `读取本机监听面文件失败：${file}（${error?.code || error?.message || error}）`
+    }
+  } else if (process.platform === 'win32') {
+    const result = await collectWindowsLocalSurface()
+    if (result.ok) {
+      data = { listeners: result.listeners, os: result.os }
+      source = 'plugin'
+    } else reason = result.error
+  } else if (process.platform === 'linux') {
+    const result = await collectLinuxLocalSurface()
+    if (result.ok) {
+      data = { listeners: result.listeners, os: result.os }
+      source = 'plugin'
+    } else reason = result.error
+  } else if (process.platform === 'darwin') {
+    const result = await collectDarwinLocalSurface()
+    if (result.ok) {
+      data = { listeners: result.listeners, os: result.os }
+      source = 'plugin'
+    } else reason = result.error
+  } else {
+    reason = `当前平台（${process.platform}）不支持本机监听面采集，请使用 localListenersPath 提供导出的 JSON`
+  }
+  if (!data) {
+    return {
+      output: {
+        requested: true,
+        available: false,
+        source: 'unavailable',
+        reason: reason || '本机监听面采集失败',
+        totals: zeroTotals(),
+        gaps: [],
+      },
+      byPort: null,
+      os: null,
+    }
+  }
+  const { totals, byPort } = summarizeLocalListeners(data.listeners)
+  return {
+    output: { requested: true, available: true, source, reason: '', totals, gaps: [] },
+    byPort,
+    os: data.os ? normalizeOsInfo(data.os) : null,
+  }
+}
+
+/** 为某个被扫描的开放端口匹配本机监听记录（同端口 + 绑定范围匹配目标地址）。 */
+function pickLocalListener(byPort, port, targetAddress) {
+  if (!byPort) return null
+  const listener = byPort.get(Number(port))
+  if (!listener) return null
+  const address = String(targetAddress || '')
+  const isLoopbackTarget = address.startsWith('127.') || address === '::1'
+  if (listener.bind === 'loopback' && !isLoopbackTarget) return null
+  if (listener.bind === 'specific' && listener.address && listener.address !== address) return null
+  return listener
+}
+
+function applyLocalListenerToPort(port, listener, includePaths) {
+  port.bind = listener.bind
+  if (listener.processName) port.processName = listener.processName
+  if (listener.service) port.service = listener.service
+  if (includePaths && listener.exePath) port.exePath = listener.exePath
+  if (listener.fileVersion) port.fileVersion = listener.fileVersion
+  if (listener.product) port.product = listener.product
+  if (listener.company) port.company = listener.company
+}
+
+/** 对比“授权清单覆盖的端口”与“实际监听端口”，找出未纳入清单的非回环监听（只提示，不自动扫描）。 */
+function computeLocalSurfaceGaps(localByPort, plan) {
+  const scopePorts = new Set()
+  // 只把开启 localSurface 的目标端口视为“本机已授权端口”，避免远程资产的端口误算成覆盖
+  for (const asset of plan.assets) {
+    if (asset.localSurface !== true) continue
+    for (const port of asset.ports) scopePorts.add(Number(port))
+  }
+  const gaps = []
+  let covered = 0
+  let reachable = 0
+  for (const listener of localByPort.values()) {
+    if (listener.bind === 'all' || listener.bind === 'specific') {
+      reachable += 1
+      if (scopePorts.has(listener.port)) covered += 1
+      else {
+        gaps.push({
+          port: listener.port,
+          bind: listener.bind,
+          processName: listener.processName || '',
+          service: listener.service || '',
+        })
+      }
+    }
+  }
+  gaps.sort((a, b) => a.port - b.port)
+  return { gaps, reachable, covered }
+}
+
+function coverageRisk(localSurface, coverage) {
+  if (!localSurface?.available || !coverage || !Array.isArray(coverage.gaps) || coverage.gaps.length === 0) return []
+  const gaps = coverage.gaps
+  const preview = gaps
+    .slice(0, 10)
+    .map((gap) => `${gap.port}（${gap.processName || '未知进程'}${gap.service ? ` / 服务 ${gap.service}` : ''}，${gap.bind}）`)
+    .join('、')
+  return [
+    {
+      name: '本机监听面',
+      address: 'local',
+      port: 0,
+      category: 'coverage',
+      level: 'medium',
+      title: `监听面大于授权清单（实际 ${coverage.reachable} 个 / 清单覆盖 ${coverage.covered} 个）`,
+      detail:
+        `本机实际有 ${coverage.reachable} 个非回环监听端口，其中 ${coverage.covered} 个在授权清单内；以下 ${gaps.length} 个未纳入清单：${preview}${gaps.length > 10 ? ` 等 ${gaps.length} 个` : ''}。` +
+        `这属于漏扫提示：本工具不会自动扫描清单外的端口；如确属应纳管资产，请将其补充到授权清单后单独授权扫描。`,
     },
+  ]
+}
+
+function summarizeLocalSurface(localSurface) {
+  if (!localSurface?.requested) return ''
+  if (!localSurface.available) return `未采集本机监听面：${localSurface.reason || '采集失败'}。`
+  const totals = localSurface.totals || {}
+  const head = `本机监听面归属（来源 ${localSurface.source === 'file' ? '本地导出文件' : '本机实时采集'}）：共 ${totals.listeners ?? 0} 个监听端口（全网卡 ${totals.all ?? 0} / 指定地址 ${totals.specific ?? 0} / 回环 ${totals.loopback ?? 0}）。`
+  const gaps = Array.isArray(localSurface.gaps) ? localSurface.gaps : []
+  if (gaps.length === 0) return `${head}非回环监听端口均已包含在授权清单内。`
+  const preview = gaps
+    .slice(0, 8)
+    .map((gap) => `${gap.port}（${gap.processName || '未知进程'}${gap.service ? `/${gap.service}` : ''}，${gap.bind}）`)
+    .join('、')
+  return `${head}监听面大于授权清单：${gaps.length} 个非回环端口未纳入清单（${preview}${gaps.length > 8 ? ' 等' : ''}），已作为覆盖风险提示，不会自动扫描。`
+}
+
+// 本机可执行文件 → 生命周期产品（只收录 endoflife.date 真有周期数据的开源组件）
+const LOCAL_COMPONENT_RULES = [
+  { re: /^nginx(\.exe)?$/i, product: 'nginx', slug: 'nginx' },
+  { re: /^(httpd|apache2)(\.exe)?$/i, product: 'Apache HTTP Server', slug: 'apache-http-server' },
+  { re: /^mysqld(\.exe)?$/i, product: 'MySQL', slug: 'mysql' },
+  { re: /^postgres(ql)?(\.exe)?$/i, product: 'PostgreSQL', slug: 'postgresql' },
+  { re: /^redis[-_]?server(\.exe)?$/i, product: 'Redis', slug: 'redis' },
+  { re: /^dockerd(\.exe)?$/i, product: 'Docker Engine', slug: 'docker-engine' },
+  { re: /^node(\.exe)?$/i, product: 'Node.js', slug: 'nodejs' },
+  { re: /^python[0-9.]*(\.exe)?$/i, product: 'Python', slug: 'python' },
+  { re: /^java(w)?(\.exe)?$/i, product: 'Java', slug: '' },
+  { re: /^sshd?(\.exe)?$/i, product: 'OpenSSH', slug: '' },
+]
+
+// Windows 系统进程/组件：由本机操作系统 EOL 统一覆盖，不逐个塞进“无公开情报源”清单
+const OS_COMPONENT_RE = /^(svchost|services|lsass|wininit|system|csrss|smss|winlogon|spoolsv|lsm|winlogon)(\.exe)?$/i
+
+/**
+ * 通道 3：本机二进制归属（最高优先级信源，由 localSurface 提供 processName / product / fileVersion）。
+ * 返回 { kind, product, processName, service, version, rawVersion, slug, label }：
+ * - oss-eol：命中开源组件表，交给 EOL 通道（版本缺失时进 eolUnknown）
+ * - no-intel-source：专有商业软件或未收录组件（有版本号），明确列入“无公开情报源”
+ * - local-binary：本机二进制没有可识别版本信息
+ */
+export function parseLocalFingerprint(entry) {
+  const processName = String(entry?.processName ?? '').trim()
+  const product = String(entry?.product ?? '').trim()
+  const rawVersion = String(entry?.fileVersion ?? '').trim()
+  const service = String(entry?.service ?? '').trim()
+  if (!processName && !product && !rawVersion) return null
+  const version = normalizeFileVersion(rawVersion)
+  const exeBase = entry?.exePath ? basename(String(entry.exePath)) : ''
+  const probeNames = [exeBase, processName, product].filter(Boolean)
+  if (OS_COMPONENT_RE.test(processName) || OS_COMPONENT_RE.test(exeBase) || /Microsoft.*Windows.*Operating System/i.test(product)) {
+    return {
+      kind: 'os-component',
+      product: product || processName,
+      slug: '',
+      processName,
+      service,
+      version,
+      rawVersion,
+      label: `${product || processName}${version ? ` ${version}` : ''}（本机操作系统组件，由 OS 级 EOL 统一覆盖）`,
+    }
+  }
+  for (const rule of LOCAL_COMPONENT_RULES) {
+    if (rule.re.test(processName) || rule.re.test(exeBase) || (product && rule.re.test(product))) {
+      return {
+        kind: 'oss-eol',
+        product: rule.product,
+        slug: rule.slug,
+        processName,
+        service,
+        version,
+        rawVersion,
+        label: `${rule.product}${version ? ` ${version}` : ''}（本机进程 ${processName || exeBase || product}）`,
+      }
+    }
+  }
+  const identity = product && product !== processName ? `${processName || product} / ${product}` : processName || product || exeBase || '未知进程'
+  return {
+    kind: version ? 'no-intel-source' : 'local-binary',
+    product: product || processName || exeBase,
+    slug: '',
+    processName,
+    service,
+    version,
+    rawVersion,
+    label: `${identity}${version ? ` ${version}` : ''}`,
   }
 }
 
@@ -2563,24 +3472,42 @@ const FINGERPRINT_RULES = [
   { re: /\bWEBrick\/([0-9][0-9A-Za-z._-]*)/i, product: 'WEBrick', ecosystem: 'RubyGems', package: 'webrick' },
   { re: /Passenger(?:\([^)]{0,8}\))?[\s/]*([0-9][0-9A-Za-z._-]*)/i, product: 'Phusion Passenger', ecosystem: 'RubyGems', package: 'passenger' },
   { re: /\bCowboy\/([0-9][0-9A-Za-z._-]*)/i, product: 'Cowboy', ecosystem: 'Hex', package: 'cowboy' },
+  { re: /\bRails[\/\s:]+v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)/i, product: 'Ruby on Rails', ecosystem: 'RubyGems', package: 'railties' },
+  { re: /\bExpress[\/\s:]+v?([0-9]+\.[0-9]+\.[0-9]+)/i, product: 'Express', ecosystem: 'npm', package: 'express' },
 ]
 
-// 常见但 OSV 不覆盖（或响应头不带版本、无法核对）的产品：明确提示“未纳入核对”，而不是静默忽略
+// 常见但 OSV 不覆盖（或响应头不带版本、无法核对）的产品：明确提示“未纳入核对”，并带原因分类
 const FINGERPRINT_UNMAPPED_RULES = [
-  { re: /nginx\/([0-9][0-9A-Za-z._-]*)/i, product: 'nginx' },
-  { re: /openresty\/([0-9][0-9A-Za-z._-]*)/i, product: 'OpenResty' },
-  { re: /Apache\/([0-9][0-9A-Za-z._-]*)/i, product: 'Apache HTTP Server' },
-  { re: /Microsoft-IIS\/([0-9][0-9A-Za-z._-]*)/i, product: 'Microsoft IIS' },
-  { re: /PHP\/([0-9][0-9A-Za-z._-]*)/i, product: 'PHP' },
-  { re: /OpenSSH[_-]([0-9][0-9A-Za-z._-]*)/i, product: 'OpenSSH' },
-  { re: /Apache-Coyote\b/i, product: 'Apache Tomcat (Apache-Coyote 为协议标识，响应头不含 Tomcat 版本)' },
-  { re: /\bKestrel\b/i, product: 'ASP.NET Core Kestrel（响应头不含版本）' },
-  { re: /X-Powered-By:\s*Express\b/i, product: 'Express（响应头不含版本）' },
-  { re: /\bCaddy\b/i, product: 'Caddy（响应头不含版本）' },
-  { re: /\bHypercorn\b/i, product: 'Hypercorn（响应头不含版本）' },
-  { re: /\buvicorn\b/i, product: 'Uvicorn（响应头不含版本）' },
-  { re: /\bpuma\b/i, product: 'Puma（响应头不含版本）' },
+  { re: /nginx\/([0-9][0-9A-Za-z._-]*)/i, product: 'nginx', reason: 'no-osv-ecosystem' },
+  { re: /openresty\/([0-9][0-9A-Za-z._-]*)/i, product: 'OpenResty', reason: 'no-osv-ecosystem' },
+  { re: /Apache\/([0-9][0-9A-Za-z._-]*)/i, product: 'Apache HTTP Server', reason: 'no-osv-ecosystem' },
+  { re: /Microsoft-IIS\/([0-9][0-9A-Za-z._-]*)/i, product: 'Microsoft IIS', reason: 'no-osv-ecosystem' },
+  { re: /PHP\/([0-9][0-9A-Za-z._-]*)/i, product: 'PHP', reason: 'no-osv-ecosystem' },
+  { re: /OpenSSH[_-]([0-9][0-9A-Za-z._-]*)/i, product: 'OpenSSH', reason: 'no-osv-ecosystem' },
+  { re: /Apache-Coyote\b/i, product: 'Apache Tomcat (Apache-Coyote 为协议标识，响应头不含 Tomcat 版本)', reason: 'version-not-exposed' },
+  { re: /\bKestrel\b/i, product: 'ASP.NET Core Kestrel（响应头不含版本）', reason: 'version-not-exposed' },
+  { re: /X-Powered-By:\s*Express\b/i, product: 'Express（响应头不含版本）', reason: 'version-not-exposed' },
+  { re: /\bCaddy\b/i, product: 'Caddy（响应头不含版本）', reason: 'version-not-exposed' },
+  { re: /\bHypercorn\b/i, product: 'Hypercorn（响应头不含版本）', reason: 'version-not-exposed' },
+  { re: /\buvicorn\b/i, product: 'Uvicorn（响应头不含版本）', reason: 'version-not-exposed' },
+  { re: /\bpuma\b/i, product: 'Puma（响应头不含版本）', reason: 'version-not-exposed' },
+  { re: /^(?:X-Generator:\s*)?WordPress[\/\s:]*v?([0-9][0-9A-Za-z._-]*)/i, product: 'WordPress', reason: 'no-osv-ecosystem' },
+  { re: /^(?:X-Generator:\s*)?Drupal[\/\s:]*v?([0-9][0-9A-Za-z._-]*)/i, product: 'Drupal', reason: 'no-osv-ecosystem' },
+  { re: /^(?:X-Generator:\s*)?Joomla!?[\/\s:]*(?:version\s*)?v?([0-9][0-9A-Za-z._-]*)/i, product: 'Joomla', reason: 'no-osv-ecosystem' },
 ]
+
+const FINGERPRINT_UNMAPPED_REASON_TEXT = {
+  'no-osv-ecosystem': 'OSV 无该产品上游生态（响应头给出的是上游版本，不能冒充发行版包版本）',
+  'version-not-exposed': '响应头/横幅不含可解析的版本号',
+  'no-intel-source': '无公开情报源（专有商业软件或未收录组件），建议查阅厂商安全公告',
+  'budget-exceeded': '超出单次指纹核对上限',
+  'local-binary': '本机二进制未提供可识别版本信息',
+}
+
+function formatUnmappedEntry(where, label, category) {
+  const reason = FINGERPRINT_UNMAPPED_REASON_TEXT[category] || '未能核对'
+  return `${where}${label}：${reason} [${category}]`
+}
 
 const PORT_DIFF_FIELDS = [
   ['protocol', '协议'],
@@ -2592,36 +3519,70 @@ const PORT_DIFF_FIELDS = [
   ['banner', '服务横幅'],
 ]
 
-function parseMappedFingerprint(entry) {
-  for (const rule of FINGERPRINT_RULES) {
-    for (const text of [entry?.httpServer, entry?.banner]) {
-      if (!text) continue
-      const match = rule.re.exec(String(text))
-      if (match) {
-        return {
-          product: rule.product,
-          ecosystem: rule.ecosystem,
-          package: rule.package,
-          version: match[1].replace(/[._-]+$/, ''),
-        }
-      }
-    }
+/** 指纹文本源有序列表（命中源会回记到 attributionSource）。 */
+function fingerprintSources(entry) {
+  const sources = []
+  const push = (source, text) => {
+    const value = String(text ?? '').trim()
+    if (value) sources.push({ source, text: value })
   }
-  return null
+  push('httpServer', entry?.httpServer)
+  push('banner', entry?.banner)
+  push('probeVersion', entry?.probeVersion)
+  push('xRuntime', entry?.httpRuntime)
+  push('xGenerator', entry?.httpGenerator)
+  push('xAspNet', entry?.httpAspNet)
+  push('tlsCert', [entry?.tlsSubject, entry?.tlsIssuer].filter(Boolean).join(' / '))
+  return sources
 }
 
-function parseUnmappedFingerprint(entry) {
-  for (const rule of FINGERPRINT_UNMAPPED_RULES) {
-    for (const text of [entry?.httpServer, entry?.banner]) {
-      if (!text) continue
-      const match = rule.re.exec(String(text))
-      if (match) {
-        const version = match[1] ? String(match[1]).replace(/[._-]+$/, '') : ''
-        return version ? `${rule.product} ${version}` : rule.product
-      }
+/** 一个端口可能同时暴露多个可核对产品（如同端口有 nginx + Rails + Express），返回全部命中项。 */
+function parseMappedFingerprints(entry) {
+  const out = []
+  const seen = new Set()
+  const sources = fingerprintSources(entry)
+  for (const rule of FINGERPRINT_RULES) {
+    for (const { source, text } of sources) {
+      const match = rule.re.exec(text)
+      if (!match) continue
+      const version = String(match[1]).replace(/[._-]+$/, '')
+      const key = `${rule.ecosystem}:${rule.package}@${version}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({
+        product: rule.product,
+        ecosystem: rule.ecosystem,
+        package: rule.package,
+        version,
+        attributionSource: source,
+      })
     }
   }
-  return ''
+  return out
+}
+
+function parseUnmappedFingerprints(entry) {
+  const out = []
+  const seen = new Set()
+  const push = (label, category, source) => {
+    const key = `${label}|${category}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push({ label, category, source })
+  }
+  for (const { source, text } of fingerprintSources(entry)) {
+    if (source === 'xAspNet') {
+      push(`ASP.NET ${text}`, 'no-osv-ecosystem', source)
+      continue
+    }
+    for (const rule of FINGERPRINT_UNMAPPED_RULES) {
+      const match = rule.re.exec(text)
+      if (!match) continue
+      const version = match[1] ? String(match[1]).replace(/[._-]+$/, '') : ''
+      push(version ? `${rule.product} ${version}` : rule.product, rule.reason || 'no-osv-ecosystem', source)
+    }
+  }
+  return out
 }
 
 /** 把扫描结果展开为 address|port 索引，便于对比与导出。 */
@@ -2723,15 +3684,26 @@ async function appendAssetHistory(file, snapshot) {
 async function checkAssetFingerprints(results, outerSignal) {
   const checks = []
   const unmapped = []
+  const unmappedSeen = new Set()
+  const pushUnmapped = (where, label, category) => {
+    const line = formatUnmappedEntry(where, label, category)
+    if (unmappedSeen.has(line)) return
+    unmappedSeen.add(line)
+    unmapped.push(line)
+  }
   const cache = new Map()
   for (const item of results) {
     for (const port of item.ports) {
-      const mapped = parseMappedFingerprint(port)
-      if (mapped) {
+      const where = `${item.name}（${item.address}:${port.port}）`
+      // 通道 3：本机二进制归属优先（有确切的进程/文件版本时不再依赖响应头）
+      const local = parseLocalFingerprint(port)
+      if (local && (local.kind === 'no-intel-source' || local.kind === 'local-binary')) {
+        pushUnmapped(where, local.label, local.kind)
+      }
+      const mappedList = parseMappedFingerprints(port)
+      for (const mapped of mappedList) {
         if (checks.length >= ASSET_MAX_FINGERPRINT_CHECKS) {
-          unmapped.push(
-            `${item.name}（${item.address}:${port.port}）${mapped.product} ${mapped.version}：超出单次核对上限（${ASSET_MAX_FINGERPRINT_CHECKS}），未查询`,
-          )
+          pushUnmapped(where, `${mapped.product} ${mapped.version}`, 'budget-exceeded')
           continue
         }
         let vulns = []
@@ -2767,6 +3739,7 @@ async function checkAssetFingerprints(results, outerSignal) {
           ecosystem: mapped.ecosystem,
           package: mapped.package,
           version: mapped.version,
+          attributionSource: mapped.attributionSource,
           severity,
           vulnCount: sorted.length,
           kevCount: sorted.filter((vuln) => vuln.inKev).length,
@@ -2774,10 +3747,18 @@ async function checkAssetFingerprints(results, outerSignal) {
           vulns: sorted,
           error,
         })
-        continue
       }
-      const label = parseUnmappedFingerprint(port)
-      if (label) unmapped.push(`${item.name}（${item.address}:${port.port}）${label}：OSV 未覆盖该产品或响应头不含可映射版本，未查询`)
+      // 已由本机开源组件归属交给 EOL 通道的（oss-eol），或 Windows 系统组件（os-component，由 OS EOL 覆盖），不再记入 OSV 未覆盖清单
+      if (local && (local.kind === 'oss-eol' || local.kind === 'os-component')) continue
+      const unmappedList = parseUnmappedFingerprints(port)
+      for (const unm of unmappedList) {
+        // 已经按版本识别为 Express 的端口不再重复报“Express 响应头不含版本”
+        if (unm.label.startsWith('Express') && mappedList.some((entry) => entry.package === 'express')) continue
+        pushUnmapped(where, unm.label, unm.category)
+      }
+      if (port.httpRuntime && !mappedList.some((entry) => entry.package === 'railties')) {
+        pushUnmapped(where, 'Rails（X-Runtime 响应头存在，但未暴露可解析的版本号）', 'version-not-exposed')
+      }
     }
   }
   const allVulns = checks.flatMap((check) => check.vulns)
@@ -2834,18 +3815,19 @@ function describeDiff(diff) {
 function summarizeFingerprintChecks(checks, unmapped) {
   const parts = checks.map((check) => {
     const where = `${check.name}（${check.address}:${check.port}）`
+    const via = check.attributionSource ? `，来源 ${check.attributionSource}` : ''
     if (check.error) {
-      return `${where}${check.product} ${check.version}（${check.ecosystem} ${check.package}）：OSV 查询失败（${cleanText(check.error, 80)}）`
+      return `${where}${check.product} ${check.version}（${check.ecosystem} ${check.package}${via}）：OSV 查询失败（${cleanText(check.error, 80)}）`
     }
     if (check.vulnCount === 0) {
-      return `${where}${check.product} ${check.version}（${check.ecosystem} ${check.package}）：OSV 未查到公开已知漏洞`
+      return `${where}${check.product} ${check.version}（${check.ecosystem} ${check.package}${via}）：OSV 未查到公开已知漏洞`
     }
     const top = check.vulns
       .slice(0, 3)
       .map((vuln) => `${vuln.id}（${vulnTag(vuln)}）`)
       .join('；')
     return (
-      `${where}${check.product} ${check.version}（${check.ecosystem} ${check.package}）：命中 ${check.vulnCount} 条，最高 ${check.severity}` +
+      `${where}${check.product} ${check.version}（${check.ecosystem} ${check.package}${via}）：命中 ${check.vulnCount} 条，最高 ${check.severity}` +
       (check.kevCount > 0 ? `，KEV 已利用 ${check.kevCount} 条` : '') +
       (check.maxEpss ? `，最高 EPSS ${check.maxEpss}` : '') +
       `；前 ${Math.min(3, check.vulnCount)} 条：${top}`
@@ -2855,9 +3837,19 @@ function summarizeFingerprintChecks(checks, unmapped) {
     parts.length > 0
       ? `服务指纹 OSV 核对：${parts.join('；')}。`
       : '服务指纹 OSV 核对：未识别到可映射到 OSV 生态包的服务指纹。'
+  const categoryCounts = {}
+  for (const line of unmapped) {
+    const match = /\[([a-z-]+)\]$/.exec(line)
+    if (match) categoryCounts[match[1]] = (categoryCounts[match[1]] ?? 0) + 1
+  }
+  const categoryText = Object.entries(categoryCounts)
+    .map(([key, count]) => `${key} ${count}`)
+    .join(' / ')
   const tail =
-    (unmapped.length > 0 ? `未纳入核对：${unmapped.join('；')}。` : '') +
-    '指纹版本来自响应头/横幅，可能被改写、缺失或与底层组件不一致，命中结果需人工确认；未命中不等于安全。'
+    (unmapped.length > 0
+      ? `未纳入核对 ${unmapped.length} 条${categoryText ? `（按原因分类：${categoryText}）` : ''}：${unmapped.join('；')}。`
+      : '') +
+    '未纳入核对按原因分类标注（no-osv-ecosystem / version-not-exposed / no-intel-source / budget-exceeded / local-binary），未纳入核对不等于安全；指纹版本来自响应头/横幅或本机文件版本，可能被改写、缺失或与底层组件不一致，命中结果需人工确认；未命中不等于安全。'
   return head + tail
 }
 
@@ -2867,23 +3859,66 @@ const EOL_API_BASE = 'https://endoflife.date/api'
 const EOL_TIMEOUT_MS = 10000
 const EOL_TTL_MS = 24 * 60 * 60 * 1000
 const EOL_SOON_DAYS = 90
-const ASSET_MAX_EOL_CHECKS = 30
+const ASSET_MAX_EOL_CHECKS = 60
 
-// 能确定对应 endoflife.date 产品的指纹（仅限响应头/横幅里带版本号的产品）
-const EOL_RULES = [
+// 已在 endoflife.date 实测存在的 slug 白名单（selftest 会断言 EOL_RULES 的 slug 全部包含于此，防止误加 java/iis 之类 404 slug）
+export const VERIFIED_EOL_SLUGS = [
+  'windows', 'windows-server', 'ubuntu', 'debian', 'mysql', 'postgresql', 'redis', 'mongodb', 'elasticsearch',
+  'nodejs', 'python', 'nginx', 'apache-http-server', 'php', 'openssl', 'docker-engine', 'rabbitmq', 'kafka',
+  'consul', 'traefik', 'caddy', 'envoy', 'vault', 'gitlab', 'wordpress', 'drupal', 'joomla', 'tomcat', 'mssql',
+  'mariadb', 'couchdb', 'haproxy', 'varnish', 'memcached', 'etcd', 'prometheus', 'grafana', 'zookeeper', 'spark',
+  'hadoop', 'golang', 'ruby', 'perl', 'erlang', 'elixir', 'dotnet', 'symfony', 'laravel', 'rails', 'django',
+  'spring-boot', 'spring-framework', 'struts', 'jenkins', 'git', 'jira', 'confluence',
+]
+
+// 能确定对应 endoflife.date 产品的指纹（响应头/横幅/探针版本里带版本号的产品）
+export const EOL_RULES = [
   { re: /nginx\/([0-9][0-9A-Za-z._-]*)/i, product: 'nginx', slug: 'nginx' },
   { re: /Apache\/([0-9][0-9A-Za-z._-]*)/i, product: 'Apache HTTP Server', slug: 'apache-http-server' },
   { re: /PHP\/([0-9][0-9A-Za-z._-]*)/i, product: 'PHP', slug: 'php' },
   { re: /OpenSSL\/([0-9][0-9A-Za-z._-]*)/i, product: 'OpenSSL', slug: 'openssl' },
   { re: /\bDocker\/([0-9][0-9A-Za-z._-]*)/i, product: 'Docker Engine', slug: 'docker-engine' },
   { re: /\bTomcat\/([0-9][0-9A-Za-z._-]*)/i, product: 'Apache Tomcat', slug: 'tomcat' },
+  { re: /\bDocker Engine[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Docker Engine', slug: 'docker-engine' },
+  { re: /\bRedis[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Redis', slug: 'redis' },
+  { re: /redis_version:([0-9][0-9A-Za-z._-]*)/i, product: 'Redis', slug: 'redis' },
+  { re: /\bMongoDB[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'MongoDB', slug: 'mongodb' },
+  { re: /\bElasticsearch[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Elasticsearch', slug: 'elasticsearch' },
+  { re: /\bMemcached[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Memcached', slug: 'memcached' },
+  { re: /\bMySQL[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'MySQL', slug: 'mysql' },
+  { re: /\bMariaDB[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'MariaDB', slug: 'mariadb' },
+  { re: /\bPostgreSQL[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'PostgreSQL', slug: 'postgresql' },
+  { re: /\bRabbitMQ[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'RabbitMQ', slug: 'rabbitmq' },
+  { re: /\bKafka[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Apache Kafka', slug: 'kafka' },
+  { re: /\bTraefik[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Traefik', slug: 'traefik' },
+  { re: /\bHAProxy[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'HAProxy', slug: 'haproxy' },
+  { re: /\bEnvoy[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Envoy', slug: 'envoy' },
+  { re: /\bConsul[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Consul', slug: 'consul' },
+  { re: /\bVault[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Vault', slug: 'vault' },
+  { re: /\bJenkins[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Jenkins', slug: 'jenkins' },
+  { re: /\bGitLab[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'GitLab', slug: 'gitlab' },
+  { re: /\bGrafana[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Grafana', slug: 'grafana' },
+  { re: /\bPrometheus[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Prometheus', slug: 'prometheus' },
+  { re: /\bNode\.?js[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Node.js', slug: 'nodejs' },
+  { re: /\bGo[\/\s]+v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)/, product: 'Go', slug: 'golang' },
+  { re: /\bRuby[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Ruby', slug: 'ruby' },
+  { re: /\.NET[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: '.NET', slug: 'dotnet' },
+  { re: /\bCaddy[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Caddy', slug: 'caddy' },
+  { re: /\bRails[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Ruby on Rails', slug: 'rails' },
+  { re: /\bDjango[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Django', slug: 'django' },
+  { re: /\bSpring Boot[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Spring Boot', slug: 'spring-boot' },
+  { re: /^(?:X-Generator:\s*)?WordPress[\/\s:]*v?([0-9][0-9A-Za-z._-]*)/i, product: 'WordPress', slug: 'wordpress' },
+  { re: /^(?:X-Generator:\s*)?Drupal[\/\s:]*v?([0-9][0-9A-Za-z._-]*)/i, product: 'Drupal', slug: 'drupal' },
+  { re: /^(?:X-Generator:\s*)?Joomla!?[\/\s:]*(?:version\s*)?v?([0-9][0-9A-Za-z._-]*)/i, product: 'Joomla', slug: 'joomla' },
 ]
 
 // 常见但 endoflife.date 未收录的产品：明确说明未判断，而不是静默跳过
 const EOL_UNSUPPORTED_RULES = [
-  { re: /OpenSSH[_-]([0-9][0-9A-Za-z._-]*)/i, product: 'OpenSSH' },
-  { re: /openresty\/([0-9][0-9A-Za-z._-]*)/i, product: 'OpenResty' },
-  { re: /Microsoft-IIS\/([0-9][0-9A-Za-z._-]*)/i, product: 'Microsoft IIS' },
+  { re: /OpenSSH[_-]([0-9][0-9A-Za-z._-]*)/i, product: 'OpenSSH', reason: 'endoflife.date 未收录该产品周期数据' },
+  { re: /openresty\/([0-9][0-9A-Za-z._-]*)/i, product: 'OpenResty', reason: 'endoflife.date 未收录该产品周期数据' },
+  { re: /Microsoft-IIS\/([0-9][0-9A-Za-z._-]*)/i, product: 'Microsoft IIS', reason: 'endoflife.date 未收录该产品周期数据' },
+  { re: /\bJava[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Java', reason: 'endoflife.date 无 java / openjdk 周期（已实测 404）' },
+  { re: /\bMicrosoft Exchange[\/\s]+v?([0-9][0-9A-Za-z._-]*)/i, product: 'Microsoft Exchange', reason: 'endoflife.date 未收录该产品周期数据' },
 ]
 
 const eolCycleCache = new Map()
@@ -2921,6 +3956,12 @@ async function loadEolCycles(slug, outerSignal) {
         eol: item.eol === false ? '' : item.eol === true ? 'eol' : String(item.eol ?? ''),
         latest: String(item.latest ?? ''),
         latestReleaseDate: String(item.latestReleaseDate ?? ''),
+        extendedSupport:
+          item.extendedSupport === false || item.extendedSupport === undefined || item.extendedSupport === null
+            ? ''
+            : item.extendedSupport === true
+              ? 'eol'
+              : String(item.extendedSupport),
         lts: item.lts === true,
       }))
     if (cycles.length === 0) throw new Error('endoflife.date 周期数据为空')
@@ -2947,7 +3988,7 @@ function parseVersionParts(version) {
 }
 
 /** 在周期列表中按“最长数字前缀”匹配版本（1.18.0 → 1.18；1.1.1k → 1.1.1；24.0.7 → 24.0）。 */
-function matchEolCycle(cycles, version) {
+export function matchEolCycle(cycles, version) {
   const parsed = parseVersionParts(version)
   if (!parsed) return null
   for (let n = parsed.nums.length; n >= 1; n -= 1) {
@@ -2980,121 +4021,259 @@ function eolStatusLabel(status) {
   return '查询失败'
 }
 
-/** 识别端口指纹中的产品版本并核对 endoflife.date 生命周期。单次最多核对 30 个指纹。 */
+/** EOL 提取使用的文本源（响应头/横幅/协议只读探针版本/生成器头/运行时头）。 */
+function eolTextSources(port) {
+  return [port?.httpServer, port?.banner, port?.probeVersion, port?.httpGenerator, port?.httpRuntime]
+    .map((value) => String(value ?? '').trim())
+    .filter(Boolean)
+}
+
+/** 识别端口指纹中的产品版本并核对 endoflife.date 生命周期。单次最多核对 60 个指纹。 */
 async function checkAssetEol(results, outerSignal) {
   const checks = []
   const unsupported = []
   const unsupportedSeen = new Set()
+  const unknown = []
+  const unknownSeen = new Set()
   const cache = new Map()
   const todayStr = new Date().toISOString().slice(0, 10)
+  const pushNote = (list, seen, note) => {
+    if (seen.has(note)) return
+    seen.add(note)
+    list.push(note)
+  }
+  const runCheck = async (item, port, rule, version) => {
+    if (checks.length >= ASSET_MAX_EOL_CHECKS) {
+      pushNote(
+        unsupported,
+        unsupportedSeen,
+        `${item.name}（${item.address}:${port.port}）${rule.product} ${version}：超出单次生命周期核对上限（${ASSET_MAX_EOL_CHECKS}），未查询`,
+      )
+      return
+    }
+    let cycles = null
+    let error = ''
+    try {
+      if (!cache.has(rule.slug)) cache.set(rule.slug, loadEolCycles(rule.slug, outerSignal))
+      cycles = await cache.get(rule.slug)
+    } catch (err) {
+      error = err?.message ?? String(err)
+    }
+    const baseCheck = {
+      name: item.name,
+      address: item.address,
+      port: port.port,
+      product: rule.product,
+      slug: rule.slug,
+      version,
+      cycle: '',
+      status: 'error',
+      eolDate: '',
+      extendedSupport: '',
+      latest: '',
+      latestReleaseDate: '',
+      outdated: false,
+      error,
+      os: false,
+    }
+    if (!cycles) {
+      checks.push(baseCheck)
+      return
+    }
+    const cycle = matchEolCycle(cycles, version)
+    if (!cycle) {
+      checks.push({ ...baseCheck, status: 'unknown', error: '' })
+      pushNote(
+        unknown,
+        unknownSeen,
+        `${item.name}（${item.address}:${port.port}）${rule.product} ${version}：未匹配到 endoflife.date 版本周期（可能版本过旧或格式不受支持）`,
+      )
+      return
+    }
+    let status = 'supported'
+    let eolDate = ''
+    if (cycle.eol === 'eol') {
+      status = 'eol'
+    } else if (cycle.eol) {
+      eolDate = cycle.eol
+      if (/^\d{4}-\d{2}-\d{2}$/.test(eolDate)) {
+        if (eolDate <= todayStr) status = 'eol'
+        else {
+          const daysLeft = Math.round(
+            (Date.parse(`${eolDate}T00:00:00Z`) - Date.parse(`${todayStr}T00:00:00Z`)) / 86400000,
+          )
+          if (daysLeft <= EOL_SOON_DAYS) status = 'eol-soon'
+        }
+      }
+    }
+    const outdated = Boolean(cycle.latest && compareVersions(version, cycle.latest) < 0)
+    checks.push({
+      ...baseCheck,
+      cycle: cycle.cycle,
+      status,
+      eolDate,
+      extendedSupport: cycle.extendedSupport ?? '',
+      latest: cycle.latest,
+      latestReleaseDate: cycle.latestReleaseDate,
+      outdated,
+      error: '',
+    })
+  }
+
   for (const item of results) {
     for (const port of item.ports) {
+      const sources = eolTextSources(port)
       const matchedList = []
+      const seenKey = new Set()
       for (const rule of EOL_RULES) {
         let version = ''
-        for (const text of [port.httpServer, port.banner]) {
-          if (!text) continue
-          const hit = rule.re.exec(String(text))
+        for (const text of sources) {
+          const hit = rule.re.exec(text)
           if (hit) {
             version = hit[1].replace(/[._-]+$/, '')
             break
           }
         }
-        if (version) matchedList.push({ rule, version })
+        if (!version) continue
+        const key = `${rule.slug}|${version}`
+        if (seenKey.has(key)) continue
+        seenKey.add(key)
+        matchedList.push({ rule, version })
       }
-      for (const { rule, version } of matchedList) {
-        if (checks.length >= ASSET_MAX_EOL_CHECKS) {
-          const note = `${item.name}（${item.address}:${port.port}）${rule.product} ${version}：超出单次生命周期核对上限（${ASSET_MAX_EOL_CHECKS}），未查询`
-          if (!unsupportedSeen.has(note)) {
-            unsupportedSeen.add(note)
-            unsupported.push(note)
-          }
-          continue
-        }
-        let cycles = null
-        let error = ''
-        try {
-          if (!cache.has(rule.slug)) cache.set(rule.slug, loadEolCycles(rule.slug, outerSignal))
-          cycles = await cache.get(rule.slug)
-        } catch (err) {
-          error = err?.message ?? String(err)
-        }
-        const baseCheck = {
-          name: item.name,
-          address: item.address,
-          port: port.port,
-          product: rule.product,
-          slug: rule.slug,
-          version,
-          cycle: '',
-          status: 'error',
-          eolDate: '',
-          latest: '',
-          latestReleaseDate: '',
-          outdated: false,
-          error,
-        }
-        if (!cycles) {
-          checks.push(baseCheck)
-          continue
-        }
-        const cycle = matchEolCycle(cycles, version)
-        if (!cycle) {
-          checks.push({ ...baseCheck, status: 'unknown', error: '' })
-          continue
-        }
-        let status = 'supported'
-        let eolDate = ''
-        if (cycle.eol === 'eol') {
-          status = 'eol'
-        } else if (cycle.eol) {
-          eolDate = cycle.eol
-          if (/^\d{4}-\d{2}-\d{2}$/.test(eolDate)) {
-            if (eolDate <= todayStr) status = 'eol'
-            else {
-              const daysLeft = Math.round(
-                (Date.parse(`${eolDate}T00:00:00Z`) - Date.parse(`${todayStr}T00:00:00Z`)) / 86400000,
-              )
-              if (daysLeft <= EOL_SOON_DAYS) status = 'eol-soon'
-            }
+      // 通道 3：本机二进制版本作为 EOL 输入（不与响应头重复）
+      const local = parseLocalFingerprint(port)
+      if (local && local.kind === 'oss-eol') {
+        if (!local.slug) {
+          pushNote(
+            unsupported,
+            unsupportedSeen,
+            `${item.name}（${item.address}:${port.port}）${local.product}${local.version ? ` ${local.version}` : ''}（本机进程 ${local.processName || 'unknown'}）：endoflife.date 未收录该产品周期数据，未判断生命周期`,
+          )
+        } else if (!local.version) {
+          pushNote(
+            unknown,
+            unknownSeen,
+            `${item.name}（${item.address}:${port.port}）${local.product}（本机进程 ${local.processName || 'unknown'}）：本机二进制未提供可识别版本号，未匹配生命周期周期`,
+          )
+        } else {
+          const key = `${local.slug}|${local.version}`
+          if (!seenKey.has(key)) {
+            seenKey.add(key)
+            matchedList.push({ rule: { product: local.product, slug: local.slug }, version: local.version })
           }
         }
-        const outdated = Boolean(cycle.latest && compareVersions(version, cycle.latest) < 0)
-        checks.push({
-          ...baseCheck,
-          cycle: cycle.cycle,
-          status,
-          eolDate,
-          latest: cycle.latest,
-          latestReleaseDate: cycle.latestReleaseDate,
-          outdated,
-          error: '',
-        })
       }
+      for (const { rule, version } of matchedList) await runCheck(item, port, rule, version)
       if (matchedList.length > 0) continue
       for (const rule of EOL_UNSUPPORTED_RULES) {
         let product = ''
         let version = ''
-        for (const text of [port.httpServer, port.banner]) {
-          if (!text) continue
-          const hit = rule.re.exec(String(text))
+        for (const text of sources) {
+          const hit = rule.re.exec(text)
           if (hit) {
             product = rule.product
-            version = hit[1].replace(/[._-]+$/, '')
+            version = hit[1] ? hit[1].replace(/[._-]+$/, '') : ''
             break
           }
         }
         if (!product) continue
-        const note = `${item.name}（${item.address}:${port.port}）${product} ${version}：endoflife.date 未收录该产品，未判断生命周期（请以发行版/厂商的安全支持周期为准）`
-        if (!unsupportedSeen.has(note)) {
-          unsupportedSeen.add(note)
-          unsupported.push(note)
-        }
+        pushNote(
+          unsupported,
+          unsupportedSeen,
+          `${item.name}（${item.address}:${port.port}）${product}${version ? ` ${version}` : ''}：${rule.reason || 'endoflife.date 未收录该产品'}，未判断生命周期（请以发行版/厂商的安全支持周期为准）`,
+        )
         break
       }
     }
   }
-  return { checks, unsupported }
+  return { checks, unsupported, unknown }
+}
+
+/** 本机操作系统生命周期核对（Windows / Ubuntu / Debian）；无法判断时写入 unknown，不猜测。 */
+async function checkOsEol(rawOs, outerSignal) {
+  const os = normalizeOsInfo(rawOs)
+  if (!os) return { checks: [], unknown: [] }
+  const todayStr = new Date().toISOString().slice(0, 10)
+  let slug = ''
+  if (os.family === 'windows') slug = 'windows'
+  else if (os.family === 'linux' && ['ubuntu', 'debian'].includes(os.id)) slug = os.id
+  if (!slug) {
+    return {
+      checks: [],
+      unknown: [`本机操作系统 ${os.label}：endoflife.date 未收录该发行版（仅支持 Windows / Ubuntu / Debian），未判断生命周期`],
+    }
+  }
+  let cycles
+  try {
+    cycles = await loadEolCycles(slug, outerSignal)
+  } catch (error) {
+    return {
+      checks: [
+        {
+          name: '本机操作系统',
+          address: 'local',
+          port: 0,
+          product: os.label,
+          slug,
+          version: os.version,
+          cycle: '',
+          status: 'error',
+          eolDate: '',
+          extendedSupport: '',
+          latest: '',
+          latestReleaseDate: '',
+          outdated: false,
+          error: String(error?.message ?? error),
+          os: true,
+        },
+      ],
+      unknown: [],
+    }
+  }
+  const cycle = matchOsEolCycle(slug, cycles, os)
+  if (!cycle) {
+    return {
+      checks: [],
+      unknown: [`本机操作系统 ${os.label}（版本 ${os.version || '未知'}）：未匹配到 endoflife.date 版本周期，未判断生命周期`],
+    }
+  }
+  let status = 'supported'
+  let eolDate = ''
+  if (cycle.eol === 'eol') {
+    status = 'eol'
+  } else if (cycle.eol) {
+    eolDate = cycle.eol
+    if (/^\d{4}-\d{2}-\d{2}$/.test(eolDate)) {
+      if (eolDate <= todayStr) status = 'eol'
+      else {
+        const daysLeft = Math.round((Date.parse(`${eolDate}T00:00:00Z`) - Date.parse(`${todayStr}T00:00:00Z`)) / 86400000)
+        if (daysLeft <= EOL_SOON_DAYS) status = 'eol-soon'
+      }
+    }
+  }
+  const outdated = Boolean(cycle.latest && os.version && compareVersions(os.version, cycle.latest) < 0)
+  return {
+    checks: [
+      {
+        name: '本机操作系统',
+        address: 'local',
+        port: 0,
+        product: os.label,
+        slug,
+        version: os.version,
+        cycle: cycle.cycle,
+        status,
+        eolDate,
+        extendedSupport: cycle.extendedSupport ?? '',
+        latest: cycle.latest,
+        latestReleaseDate: cycle.latestReleaseDate,
+        outdated,
+        error: '',
+        os: true,
+      },
+    ],
+    unknown: [],
+  }
 }
 
 const RISK_LEVEL_RANK = { critical: 4, high: 3, medium: 2, low: 1, info: 0 }
@@ -3107,6 +4286,7 @@ const RISK_CATEGORY_LABEL = {
   port: '敏感端口',
   eol: '生命周期',
   scope: '范围缺口',
+  coverage: '监听面覆盖',
 }
 const WEAK_TLS_PROTOCOLS = new Set(['SSLv2', 'SSLv3', 'TLSv1', 'TLSv1.1'])
 const WEAK_CIPHER_RE = /(RC4|3DES|(^|[-_])DES([-_]|$)|DES40|EXPORT|NULL|(^|[-_])MD5([-_]|$)|ANON|ADH|AECDH)/i
@@ -3200,12 +4380,17 @@ function detectExposedService(entry) {
   return null
 }
 
-/** 汇总单个开放端口的配置与暴露面风险。公网目标会按暴露面政策上调等级（见 README）。 */
+/** 汇总单个开放端口的配置与暴露面风险。公网目标、全网卡监听与仅回环监听会按暴露面政策调整等级（见 README）。 */
 export function collectPortRisks(item, port) {
   const risks = []
   const base = { name: item.name, address: item.address, port: port.port }
   const isPublic = item?.isPublic === true
   const add = (category, level, title, detail) => risks.push({ ...base, category, level, title, detail })
+  const bind = String(port?.bind || '')
+  const processInfo = port?.processName
+    ? `本机监听归属：进程 ${port.processName}${port.service ? `（服务 ${port.service}）` : ''}${bind ? `，绑定 ${bind}` : ''}${port.exePath ? `，路径 ${port.exePath}` : ''}。`
+    : ''
+  const loopbackNote = '仅绑定 127.0.0.1（回环地址），非网络暴露面，不构成对外暴露；如需对外提供服务请复核绑定。'
   if (port.tlsProtocol && WEAK_TLS_PROTOCOLS.has(port.tlsProtocol)) {
     add(
       'tls',
@@ -3213,8 +4398,27 @@ export function collectPortRisks(item, port) {
       `TLS 协议版本过旧（${port.tlsProtocol}${isPublic ? '，公网' : ''}）`,
       `本次握手协商出的 TLS 协议为 ${port.tlsProtocol}，属于已被淘汰的协议版本，建议禁用 TLS 1.0/1.1，仅保留 TLS 1.2 及以上。${
         isPublic ? '该目标位于公网地址，旧协议可被互联网直接利用，风险等级上调为紧急。' : ''
-      }`,
+      }${port.tlsOnly === 'legacy' ? ' 该服务只能通过旧协议握手（现代 TLS 1.2/1.3 协商失败），说明其 TLS 配置严重过旧。' : ''}`,
     )
+  }
+  const tlsProbe = port.tlsProbe
+  if (tlsProbe) {
+    const negotiated = tlsProbe.negotiated || port.tlsProtocol || ''
+    for (const [stateKey, label, code] of [
+      ['tls11', 'TLS 1.1', 'TLSv1.1'],
+      ['tls10', 'TLS 1.0', 'TLSv1'],
+    ]) {
+      if (tlsProbe[stateKey] !== 'enabled') continue
+      if (negotiated === code) continue // 正常协商已报告该版本，避免重复
+      add(
+        'tls',
+        isPublic ? 'critical' : 'high',
+        `TLS ${label.replace('TLS ', '')} 仍启用${isPublic ? '（公网）' : ''}`,
+        `通过锁定版本（${code}）的只读握手探测（客户端显式放开旧协议 @SECLEVEL=0），服务器接受了 ${label} 协商。建议在服务器配置中禁用 TLS 1.0/1.1，仅保留 TLS 1.2 及以上。${
+          isPublic ? '该目标位于公网地址，旧协议可被互联网直接利用，风险等级上调为紧急。' : ''
+        }`,
+      )
+    }
   }
   if (port.tlsCipher && isWeakCipherSuite(port.tlsCipher)) {
     add(
@@ -3259,20 +4463,47 @@ export function collectPortRisks(item, port) {
   }
   const exposed = detectExposedService(port)
   if (exposed) {
+    // 全网卡监听的内网服务上调一档（例如 TLS 包装的 ES / Docker 原本为 medium → high）；回环监听保持原等级但注明非网络暴露面
+    let level = isPublic ? 'critical' : exposed.level
+    if (!isPublic && bind === 'all' && level === 'medium') level = 'high'
+    const bindSuffix = bind === 'all' && !isPublic ? '（全网卡监听）' : ''
     add(
       'service',
-      isPublic ? 'critical' : exposed.level,
-      `疑似 ${exposed.service} 暴露${isPublic ? '（公网）' : ''}`,
-      `${exposed.detail}${isPublic ? ' 该目标位于公网地址，服务可被互联网直接访问，风险等级上调为紧急。' : ''}`,
+      level,
+      `疑似 ${exposed.service} 暴露${isPublic ? '（公网）' : bindSuffix}${port.processName ? `（进程 ${port.processName}）` : ''}`,
+      `${exposed.detail}${processInfo ? ` ${processInfo}` : ''}${bind === 'loopback' ? ` ${loopbackNote}` : ''}${
+        isPublic
+          ? ' 该目标位于公网地址，服务可被互联网直接访问，风险等级上调为紧急。'
+          : bind === 'all'
+            ? ' 该服务绑定全网卡（0.0.0.0/::），可被同网段主机直接访问，请确认访问控制。'
+            : ''
+      }`,
     )
   } else if (SENSITIVE_SERVICE_PORTS[port.port]) {
+    let level = isPublic ? 'medium' : 'info'
+    if (bind === 'loopback') level = 'info'
+    else if (bind === 'all') level = isPublic ? 'critical' : 'high'
+    const suffix = bind === 'loopback' ? '，仅本机回环' : isPublic ? '（公网）' : bind === 'all' ? '（全网卡监听）' : ''
     add(
       'port',
-      isPublic ? 'medium' : 'info',
-      `敏感端口开放（常用作 ${SENSITIVE_SERVICE_PORTS[port.port]}）${isPublic ? '（公网）' : ''}`,
+      level,
+      `敏感端口开放（常用作 ${SENSITIVE_SERVICE_PORTS[port.port]}${suffix}）${port.processName ? `（进程 ${port.processName}）` : ''}`,
       `端口 ${port.port} 是 ${SENSITIVE_SERVICE_PORTS[port.port]} 的常用端口，本次未能从响应头/横幅确认服务，请人工核实该端口用途与访问控制。${
-        isPublic ? ' 该目标位于公网地址，互联网可直接访问该端口，风险等级上调为中，请尽快确认服务类型并限制来源。' : ''
+        processInfo ? ` ${processInfo}` : ''
+      }${bind === 'loopback' ? ` ${loopbackNote}` : ''}${
+        isPublic
+          ? ' 该目标位于公网地址，互联网可直接访问该端口，风险等级上调为中甚至紧急，请尽快确认服务类型并限制来源。'
+          : bind === 'all'
+            ? ' 该端口监听全网卡（0.0.0.0/::），同网段主机可直接访问；如非必要请改为仅监听回环/内网并配置防火墙。'
+            : ''
       }`,
+    )
+  } else if (bind === 'loopback') {
+    add(
+      'port',
+      'info',
+      `回环端口开放（仅本机 127.0.0.1，非网络暴露面）${port.processName ? `（进程 ${port.processName}）` : ''}`,
+      `端口 ${port.port}${port.processName ? ` 由进程 ${port.processName} 监听，` : ' '}仅绑定回环地址，非网络暴露面，不构成对外暴露，无需按对外暴露处理；如需对外提供服务请复核绑定。`,
     )
   }
   return risks
@@ -3291,33 +4522,53 @@ function gapRisks(scopeGaps) {
   }))
 }
 
-function eolRisks(eolChecks) {
+function eolRisks(eolChecks, options = {}) {
   const risks = []
+  const publicHost = options.publicHost === true
   for (const check of eolChecks) {
     if (!check || check.error) continue
     const base = { name: check.name, address: check.address, port: check.port, category: 'eol' }
+    const esu =
+      check.extendedSupport && /^\d{4}-\d{2}-\d{2}$/.test(check.extendedSupport)
+        ? check.extendedSupport
+        : ''
     if (check.status === 'eol') {
-      risks.push({
-        ...base,
-        level: 'medium',
-        title: `${check.product} ${check.version} 已停止维护（EOL）`,
-        detail: `${check.product} ${check.version}（周期 ${check.cycle}）已于 ${check.eolDate || '较早时间'} 停止维护，不再获得安全更新，建议升级到受支持的版本${
-          check.latest ? `（该周期最新为 ${check.latest}）` : ''
-        }。`,
-      })
+      if (check.os) {
+        risks.push({
+          ...base,
+          level: publicHost ? 'critical' : 'high',
+          title: `本机操作系统 ${check.product} 已停止维护（EOL）`,
+          detail:
+            `本机操作系统 ${check.product}（周期 ${check.cycle}，版本 ${check.version}）已于 ${check.eolDate || '较早时间'} 停止常规支持，不再获得常规安全更新` +
+            `${esu ? `，扩展支持（ESU/扩展安全更新）至 ${esu}` : ''}。操作系统过旧会放大其上所有服务的风险，请尽快规划升级到受支持版本` +
+            `${check.latest ? `（该周期最新为 ${check.latest}）` : ''}${esu ? `，或在升级前购买/启用 ESU 至 ${esu}` : ''}。` +
+            (publicHost ? ' 本次授权范围包含公网/对外服务宿主机，风险等级上调为紧急。' : ''),
+        })
+      } else {
+        risks.push({
+          ...base,
+          level: 'medium',
+          title: `${check.product} ${check.version} 已停止维护（EOL）`,
+          detail: `${check.product} ${check.version}（周期 ${check.cycle}）已于 ${check.eolDate || '较早时间'} 停止维护，不再获得安全更新，建议升级到受支持的版本${
+            check.latest ? `（该周期最新为 ${check.latest}）` : ''
+          }${esu ? `；该周期扩展支持至 ${esu}` : ''}。`,
+        })
+      }
     } else if (check.status === 'eol-soon') {
       risks.push({
         ...base,
-        level: 'low',
-        title: `${check.product} ${check.version} 即将停止维护`,
-        detail: `${check.product} ${check.version}（周期 ${check.cycle}）将于 ${check.eolDate} 停止维护，请提前规划升级。`,
+        level: check.os ? 'medium' : 'low',
+        title: check.os ? `本机操作系统 ${check.product} 即将停止维护` : `${check.product} ${check.version} 即将停止维护`,
+        detail: `${check.product}${check.version ? ` ${check.version}` : ''}（周期 ${check.cycle}）将于 ${check.eolDate} 停止维护，请提前规划升级${esu ? `；扩展支持至 ${esu}` : ''}。`,
       })
     }
     if (check.status !== 'unknown' && check.outdated && check.latest) {
       risks.push({
         ...base,
         level: 'info',
-        title: `${check.product} ${check.version} 低于周期最新版本 ${check.latest}`,
+        title: check.os
+          ? `本机操作系统 ${check.product} 低于周期最新版本 ${check.latest}`
+          : `${check.product} ${check.version} 低于周期最新版本 ${check.latest}`,
         detail: `当前版本 ${check.version}，周期 ${check.cycle} 最新为 ${check.latest}${
           check.latestReleaseDate ? `（${check.latestReleaseDate}）` : ''
         }，建议升级到该周期最新补丁版本。`,
@@ -3367,35 +4618,41 @@ function summarizeScopeGaps(scopeGaps) {
   return `范围缺口（未扫描）${gaps.length} 个：${shown}${gaps.length > 5 ? ` 等 ${gaps.length} 个` : ''}。`
 }
 
-function summarizeEol(eolChecks, eolUnsupported) {
+function summarizeEol(eolChecks, eolUnsupported, eolUnknown = []) {
   const checks = Array.isArray(eolChecks) ? eolChecks : []
   const unsupported = Array.isArray(eolUnsupported) ? eolUnsupported : []
-  if (checks.length === 0 && unsupported.length === 0) return ''
+  const unknownList = Array.isArray(eolUnknown) ? eolUnknown : []
+  if (checks.length === 0 && unsupported.length === 0 && unknownList.length === 0) return ''
   // 摘要优先展示已停止/即将停止/查询失败项，最多列 6 条，避免多端口时正文过长
   const rankOf = (check) =>
     check.status === 'eol' ? 0 : check.status === 'eol-soon' ? 1 : check.error ? 2 : check.status === 'unknown' ? 3 : 4
   const ordered = [...checks].sort((a, b) => rankOf(a) - rankOf(b))
   const shown = ordered.slice(0, 6)
   const parts = shown.map((check) => {
-    const where = `${check.name}（${check.address}:${check.port}）`
-    if (check.error) return `${where}${check.product} ${check.version}：生命周期查询失败（${cleanText(check.error, 60)}）`
-    if (check.status === 'unknown') return `${where}${check.product} ${check.version}：未匹配到 endoflife.date 版本周期`
+    const where = check.os ? '本机操作系统 ' : `${check.name}（${check.address}:${check.port}）`
+    const nameText = check.os ? check.product : `${check.product} ${check.version}`
+    if (check.error) return `${where}${nameText}：生命周期查询失败（${cleanText(check.error, 60)}）`
+    if (check.status === 'unknown') return `${where}${nameText}：未匹配到 endoflife.date 版本周期`
+    const esu = check.extendedSupport && /^\d{4}-\d{2}-\d{2}$/.test(check.extendedSupport) ? `，扩展支持至 ${check.extendedSupport}` : ''
     const label =
       check.status === 'eol'
-        ? `已停止维护${check.eolDate ? `（${check.eolDate}）` : ''}`
+        ? `已停止维护${check.eolDate ? `（${check.eolDate}）` : ''}${esu}`
         : check.status === 'eol-soon'
-          ? `即将停止维护（${check.eolDate}）`
+          ? `即将停止维护（${check.eolDate}）${esu}`
           : `仍在支持期${check.eolDate ? `（至 ${check.eolDate}）` : ''}`
-    return `${where}${check.product} ${check.version}（周期 ${check.cycle}）：${label}${
-      check.outdated && check.latest ? `，低于周期最新版 ${check.latest}` : ''
+    return `${where}${nameText}（周期 ${check.cycle}）：${label}${
+      check.status !== 'eol' && check.outdated && check.latest ? `，低于周期最新版 ${check.latest}` : ''
     }`
   })
   const more = ordered.length > shown.length ? `…等 ${ordered.length} 项（完整列表见报告或 JSON 结果）` : ''
   const head = parts.length > 0 ? `生命周期（EOL）核对：${parts.join('；')}${more ? `；${more}` : ''}。` : ''
   const tail =
-    unsupported.length > 0
+    (unsupported.length > 0
       ? `未纳入 EOL 核对：${unsupported.slice(0, 4).join('；')}${unsupported.length > 4 ? ` 等 ${unsupported.length} 项` : ''}。`
-      : ''
+      : '') +
+    (unknownList.length > 0
+      ? `未判定 EOL：${unknownList.slice(0, 3).join('；')}${unknownList.length > 3 ? ` 等 ${unknownList.length} 项` : ''}。`
+      : '')
   return head + tail
 }
 
@@ -3405,6 +4662,9 @@ function describePortEntry(entry) {
   if (entry.httpServer) parts.push(`Server=${entry.httpServer}`)
   if (entry.tlsSubject) parts.push(`TLS 证书 ${entry.tlsSubject}（到期 ${entry.tlsValidTo}，剩 ${entry.tlsDaysLeft} 天）`)
   if (entry.httpStatus === 0 && entry.banner) parts.push(`横幅 ${entry.banner}`)
+  if (entry.processName) parts.push(`进程 ${entry.processName}${entry.bind ? `（${entry.bind}）` : ''}`)
+  if (entry.tlsOnly === 'legacy') parts.push('仅旧 TLS 协议可握手')
+  if (entry.probeVersion) parts.push(`版本探针 ${entry.probeVersion}`)
   return parts.join('，')
 }
 
@@ -3426,6 +4686,14 @@ function buildAssetMarkdown(result, trend = []) {
     `- 扫描规模：${result.plannedHosts} 个目标，计划 ${result.plannedChecks} 次连接，实际执行 ${result.executedChecks} 次`,
   )
   if (scopeGaps.length > 0) lines.push(`- 范围缺口：${scopeGaps.length} 个目标未扫描（见下方“范围缺口”章节）`)
+  if (result.localSurface?.requested) {
+    lines.push(
+      `- 本机监听面归属：${result.localSurface.available ? '已采集' : `未采集（${result.localSurface.reason || '采集失败'}）`}`,
+    )
+  }
+  if (Array.isArray(result.deepProbes) && result.deepProbes.length > 0) {
+    lines.push(`- 只读协议版本查询（deepProbe）：${result.deepProbes.length} 次（${result.deepProbes.join('；')}）`)
+  }
   if (result.historyPath) lines.push(`- 巡检历史快照：\`${result.historyPath}\``)
   lines.push('')
   if (scopeGaps.length > 0) {
@@ -3458,8 +4726,8 @@ function buildAssetMarkdown(result, trend = []) {
     }
     lines.push('')
     lines.push('## 端口与服务指纹', '')
-    lines.push('| 目标 | 地址 | 端口 | 协议 | HTTP 状态 | Server / X-Powered-By | TLS 协议 / 套件 | TLS 证书主题 | 证书到期（剩余天数） | 缺失安全响应头 | 服务横幅 |')
-    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+    lines.push('| 目标 | 地址 | 端口 | 协议 | HTTP 状态 | Server / X-Powered-By | TLS 协议 / 套件 | TLS 证书主题 | 证书到期（剩余天数） | 缺失安全响应头 | 服务横幅 | 本机监听归属 |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
     for (const item of result.results) {
       for (const port of item.ports) {
         const tlsSummary = [port.tlsProtocol, port.tlsCipher].filter(Boolean).join(' / ')
@@ -3469,6 +4737,13 @@ function buildAssetMarkdown(result, trend = []) {
             : port.httpStatus > 0
               ? '无'
               : '—'
+        const localBits = []
+        if (port.bind) localBits.push(port.bind)
+        if (port.processName) localBits.push(`进程 ${port.processName}${port.service ? `（${port.service}）` : ''}`)
+        if (port.exePath) localBits.push(`路径 ${port.exePath}`)
+        if (port.fileVersion) localBits.push(`版本 ${port.fileVersion}`)
+        if (port.tlsOnly === 'legacy') localBits.push('仅旧 TLS 协议')
+        if (port.probeVersion) localBits.push(`探针 ${port.probeVersion}`)
         lines.push(
           `| ${mdCell(item.name, 40)} | \`${item.address}\` | ${port.port} | ${port.protocol} | ${
             port.httpStatus || '—'
@@ -3478,11 +4753,40 @@ function buildAssetMarkdown(result, trend = []) {
           )} | ${port.tlsValidTo ? `${port.tlsValidTo}（${port.tlsDaysLeft} 天）` : '—'} | ${mdCell(
             missingHeaders,
             80,
-          )} | ${mdCell(port.banner || '—', 60)} |`,
+          )} | ${mdCell(port.banner || '—', 60)} | ${mdCell(localBits.join(' / ') || '—', 100)} |`,
         )
       }
     }
     lines.push('')
+  }
+  if (result.localSurface?.requested) {
+    lines.push('## 本机监听面归属', '')
+    const ls = result.localSurface
+    if (!ls.available) {
+      lines.push(`未采集本机监听面：${mdCell(ls.reason || '采集失败', 200)}。`, '')
+    } else {
+      const totals = ls.totals || {}
+      lines.push(
+        `- 采集来源：${ls.source === 'file' ? '本地导出文件' : '本机实时采集'}`,
+        `- 监听端口（去重）：${totals.listeners ?? 0} 个（全网卡 ${totals.all ?? 0} / 指定地址 ${totals.specific ?? 0} / 回环 ${totals.loopback ?? 0}）`,
+      )
+      const gaps = Array.isArray(ls.gaps) ? ls.gaps : []
+      if (gaps.length === 0) {
+        lines.push('- 非回环监听端口均已包含在授权清单内。', '')
+      } else {
+        lines.push(
+          `- 监听面大于授权清单：${gaps.length} 个非回环监听端口未纳入清单（仅提示，不会自动扫描清单外端口）：`,
+          '',
+          '| 端口 | 绑定 | 进程 | 服务 |',
+          '| --- | --- | --- | --- |',
+        )
+        for (const gap of gaps.slice(0, 15)) {
+          lines.push(`| ${gap.port} | ${gap.bind} | ${mdCell(gap.processName || '未知', 40)} | ${mdCell(gap.service || '—', 30)} |`)
+        }
+        if (gaps.length > 15) lines.push('', `其余 ${gaps.length - 15} 个见 JSON 结果 localSurface.gaps。`)
+        lines.push('')
+      }
+    }
   }
   lines.push('## 与上次巡检对比', '')
   if (result.diff?.baseline) {
@@ -3573,22 +4877,24 @@ function buildAssetMarkdown(result, trend = []) {
   if (eolList.length === 0) {
     lines.push('未识别到可核对生命周期的产品指纹。', '')
   } else {
-    lines.push('| 目标 | 地址:端口 | 产品 | 版本 | 周期 | 状态 | EOL 日期 | 周期最新版本 | 说明 |')
-    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+    lines.push('| 目标 | 地址:端口 | 产品 | 版本 | 周期 | 状态 | EOL 日期 | 扩展支持 | 周期最新版本 | 说明 |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
     for (const check of eolList) {
       const note = check.error
         ? `查询失败：${check.error}`
         : check.status === 'unknown'
           ? '未匹配到 endoflife.date 版本周期'
-          : check.outdated && check.latest
-            ? `低于周期最新版 ${check.latest}${check.latestReleaseDate ? `（${check.latestReleaseDate}）` : ''}`
-            : '—'
+          : check.status === 'eol' && check.extendedSupport
+            ? `常规支持已结束；扩展支持至 ${check.extendedSupport}`
+            : check.outdated && check.latest
+              ? `低于周期最新版 ${check.latest}${check.latestReleaseDate ? `（${check.latestReleaseDate}）` : ''}`
+              : '—'
       lines.push(
-        `| ${mdCell(check.name, 40)} | \`${check.address}:${check.port}\` | ${mdCell(check.product, 40)} | ${
+        `| ${check.os ? '本机操作系统' : mdCell(check.name, 40)} | ${check.os ? 'local' : `\`${check.address}:${check.port}\``} | ${mdCell(check.product, 40)} | ${
           check.version
         } | ${check.cycle || '—'} | ${mdCell(eolStatusLabel(check.status), 30)} | ${check.eolDate || '—'} | ${
-          check.latest || '—'
-        } | ${mdCell(note, 120)} |`,
+          check.extendedSupport || '—'
+        } | ${check.latest || '—'} | ${mdCell(note, 120)} |`,
       )
     }
     lines.push('')
@@ -3599,7 +4905,17 @@ function buildAssetMarkdown(result, trend = []) {
     for (const item of eolUnsupported) lines.push(`- ${mdCell(item, 180)}`)
     lines.push('')
   }
+  const eolUnknown = Array.isArray(result.eolUnknown) ? result.eolUnknown : []
+  if (eolUnknown.length > 0) {
+    lines.push('未判定 EOL 的产品（版本拿不到或未匹配到周期，不代表安全）：', '')
+    for (const item of eolUnknown) lines.push(`- ${mdCell(item, 180)}`)
+    lines.push('')
+  }
   lines.push('## 服务指纹 OSV 核对', '')
+  lines.push(
+    '> 指纹来源按优先级：本机二进制版本（localSurface）→ HTTP Server / X-Powered-By → 横幅 → 只读协议版本查询（probeVersion）→ X-Runtime / X-Generator / X-AspNet / 证书文本；命中的来源记在 `attributionSource`。未纳入核对的条目在末尾用 `[原因分类]` 标注（no-osv-ecosystem / version-not-exposed / no-intel-source / budget-exceeded / local-binary）。',
+    '',
+  )
   if (result.fingerprintChecks.length === 0) {
     lines.push('未识别到可映射到 OSV 生态包的服务指纹。', '')
   } else {
@@ -3659,9 +4975,11 @@ function buildAssetMarkdown(result, trend = []) {
   lines.push('- 未进行漏洞验证或利用、未发送攻击载荷、未尝试登录或绕过认证、未做目录爆破或压力测试。')
   lines.push('- 开放端口不等于存在漏洞；扫描结果仅代表扫描时间点的状态，请结合资产变更与授权范围一并归档。')
   lines.push('- 历史快照保存在授权清单同目录的 `.vuln-hunter-history/` 下，仅用于同一份授权清单的巡检对比，最多保留 30 次。')
-  lines.push('- 指纹版本来自 HTTP Server、X-Powered-By 或服务横幅，可能被改写、缺失或与底层组件不一致；OSV 以开源包生态为单位，只核对映射表中的产品；命中不等于可被利用，未命中不等于安全。')
+  lines.push('- 指纹版本来自本机二进制版本、HTTP Server、X-Powered-By、X-Runtime、X-Generator、只读协议版本查询或服务横幅，可能被改写、缺失或与底层组件不一致；OSV 以开源包生态为单位，只核对映射表中的产品；命中不等于可被利用，未命中不等于安全；未纳入核对按原因分类标注，未纳入不等于安全。')
   lines.push('- 配置与暴露面风险基于本次协商到的 TLS 参数、证书信息、HTTP 响应头与横幅自动判断，属于启发式提示，可能受反向代理、自定义配置或认证网关影响，请结合人工核实。')
-  lines.push('- 生命周期（EOL）数据来自公开接口 endoflife.date，仅覆盖其收录的产品；发行版回移补丁、厂商扩展支持等情况需以实际支持策略为准，EOL 判断不等于存在可直接利用漏洞。')
+  lines.push('- TLS 旧协议探测：TLS 1.0/1.1 采用锁定版本 + `@SECLEVEL=0` 的只读握手逐版本三态探测（enabled / refused / not-probeable / indeterminate）；在 Node 24 / OpenSSL 3.x 默认安全级别下，仅设置 minVersion=TLSv1 并不会真正发出 TLS 1.0/1.1 握手，因此本工具显式锁定版本并放开客户端旧协议能力。TLS 1.2/1.3 仅记录正常协商结果（另一版本为 unknown）；SSLv2/SSLv3 无法由 Node/OpenSSL 3.x 发起握手，固定标注 not-probeable；not-probeable 与 indeterminate 均表示未判定，不代表已禁用或安全。')
+  lines.push('- 生命周期（EOL）数据来自公开接口 endoflife.date，仅覆盖其收录的产品；本机操作系统 EOL 依赖 localSurface 采集到的系统版本（Windows 按 build/latest 反查周期，Linux 仅支持 Ubuntu/Debian）；发行版回移补丁、厂商扩展支持等情况需以实际支持策略为准，EOL 判断不等于存在可直接利用漏洞。')
+  lines.push('- 本机监听面归属（localSurface）为显式开关：读取本机监听端口、进程名、服务名与文件版本（可能还包含可执行文件路径，仅在 includePaths=true 时写入报告，永不进入 Webhook 载荷）；回环（127.0.0.1）监听不计为网络暴露面，检测到清单外监听只作为覆盖风险提示，不会自动扫描清单外的端口。')
   lines.push('')
   return lines.join('\n')
 }
@@ -3707,6 +5025,7 @@ function buildAssetHtml(result, trend = []) {
   const risks = Array.isArray(result.risks) ? result.risks : []
   const eolChecks = Array.isArray(result.eolChecks) ? result.eolChecks : []
   const eolUnsupported = Array.isArray(result.eolUnsupported) ? result.eolUnsupported : []
+  const eolUnknown = Array.isArray(result.eolUnknown) ? result.eolUnknown : []
   const highRiskCount = risks.filter((risk) => risk.level === 'high').length
   const midRiskCount = risks.filter((risk) => risk.level === 'medium').length
   const criticalRiskCount = risks.filter((risk) => risk.level === 'critical').length
@@ -3854,6 +5173,33 @@ function buildAssetHtml(result, trend = []) {
   }
   out.push('</section>')
 
+  if (result.localSurface?.requested) {
+    const ls = result.localSurface
+    out.push(`<h2>本机监听面归属 <span class="count">${ls.available ? `${esc(ls.totals.listeners)} 个去重监听端口` : '未采集'}</span></h2>`)
+    out.push('<div class="card">')
+    if (!ls.available) {
+      out.push(`<p class="empty">未采集本机监听面：${esc(ls.reason || '采集失败')}</p>`)
+    } else {
+      out.push(
+        `<p class="empty">来源：${ls.source === 'file' ? '本地导出文件' : '本机实时采集'}；全网卡 ${esc(ls.totals.all)} / 指定地址 ${esc(ls.totals.specific)} / 回环 ${esc(ls.totals.loopback)}（共 ${esc(ls.totals.listeners)} 个去重监听端口）。</p>`,
+      )
+      const gaps = Array.isArray(ls.gaps) ? ls.gaps : []
+      if (gaps.length === 0) {
+        out.push('<p class="empty">非回环监听端口均已包含在授权清单内。</p>')
+      } else {
+        out.push('<ul class="chips">')
+        for (const gap of gaps.slice(0, 15)) {
+          out.push(
+            `<li>:${esc(gap.port)} · ${esc(gap.bind)} · ${esc(gap.processName || '未知进程')}${gap.service ? ` · ${esc(gap.service)}` : ''}</li>`,
+          )
+        }
+        out.push('</ul>')
+        if (gaps.length > 15) out.push(`<p class="more">其余 ${esc(gaps.length - 15)} 个未纳入清单的监听端口见 JSON 结果。</p>`)
+      }
+    }
+    out.push('</div>')
+  }
+
   out.push(`<h2>资产与服务指纹 <span class="count">${result.results.length} 个目标，${openAssets.length} 个有开放端口</span></h2>`)
   if (openAssets.length === 0) {
     out.push('<div class="card"><p class="empty">未发现开放端口。</p></div>')
@@ -3890,6 +5236,19 @@ function buildAssetHtml(result, trend = []) {
       const missingHeaders = Array.isArray(port.missingSecurityHeaders) ? port.missingSecurityHeaders : []
       if (missingHeaders.length > 0) meta.push(`<span>缺失安全响应头 <b>${esc(missingHeaders.join('、'))}</b></span>`)
       if (port.banner) meta.push(`<span>横幅 <b class="mono">${esc(port.banner)}</b></span>`)
+      if (port.bind || port.processName) {
+        meta.push(
+          `<span>本机归属 <b>${esc([port.bind, port.processName ? `进程 ${port.processName}` : '', port.service ? `服务 ${port.service}` : '', port.exePath ? `路径 ${port.exePath}` : '', port.fileVersion ? `版本 ${port.fileVersion}` : ''].filter(Boolean).join(' / '))}</b></span>`,
+        )
+      }
+      if (port.tlsOnly === 'legacy') meta.push('<span>仅旧 TLS 协议可握手</span>')
+      if (port.tlsProbe) {
+        const tp = port.tlsProbe
+        meta.push(
+          `<span>TLS 版本探测 <b class="mono">1.0 ${esc(tp.tls10)} / 1.1 ${esc(tp.tls11)} / 1.2 ${esc(tp.tls12)} / 1.3 ${esc(tp.tls13)} / SSLv3 ${esc(tp.ssl3)}</b></span>`,
+        )
+      }
+      if (port.probeVersion) meta.push(`<span>只读版本查询 <b class="mono">${esc(port.probeVersion)}</b></span>`)
       if (meta.length > 0) out.push(`<div class="port-meta">${meta.join('')}</div>`)
       out.push('</div>')
     }
@@ -3979,7 +5338,7 @@ function buildAssetHtml(result, trend = []) {
     out.push('</ul></div>')
   }
 
-  out.push(`<h2>生命周期（EOL）核对 <span class="count">${eolChecks.length} 个产品指纹，${eolIssueCount} 个已停止或即将停止维护</span></h2>`)
+  out.push(`<h2>生命周期（EOL）核对 <span class="count">${eolChecks.length} 个核对项，${eolIssueCount} 个已停止或即将停止维护</span></h2>`)
   if (eolChecks.length === 0 && eolUnsupported.length === 0) {
     out.push('<div class="card"><p class="empty">未识别到可核对生命周期的产品指纹。</p></div>')
   } else {
@@ -3994,10 +5353,11 @@ function buildAssetHtml(result, trend = []) {
         let note = '—'
         if (check.error) note = `查询失败：${check.error}`
         else if (check.status === 'unknown') note = '未匹配到 endoflife.date 版本周期'
+        else if (check.status === 'eol' && check.extendedSupport) note = `常规支持已结束；扩展支持至 ${check.extendedSupport}`
         else if (check.outdated && check.latest) note = `低于周期最新版 ${check.latest}`
         out.push('<tr>')
-        out.push(`<td>${esc(check.name)}</td>`)
-        out.push(`<td class="mono">${esc(check.address)}:${esc(check.port)}</td>`)
+        out.push(`<td>${esc(check.os ? '本机操作系统' : check.name)}</td>`)
+        out.push(`<td class="mono">${esc(check.os ? 'local' : `${check.address}:${check.port}`)}</td>`)
         out.push(`<td>${esc(check.product)} ${esc(check.version)}</td>`)
         out.push(`<td class="mono">${esc(check.cycle || '—')}</td>`)
         out.push(`<td><span class="badge ${statusClass}">${esc(eolStatusLabel(check.status))}</span></td>`)
@@ -4011,6 +5371,11 @@ function buildAssetHtml(result, trend = []) {
     if (eolUnsupported.length > 0) {
       out.push('<div class="fp-title" style="margin-top:12px">未纳入 EOL 核对的产品</div><ul class="chips">')
       for (const item of eolUnsupported) out.push(`<li>${esc(item)}</li>`)
+      out.push('</ul>')
+    }
+    if (eolUnknown.length > 0) {
+      out.push('<div class="fp-title" style="margin-top:12px">未判定 EOL 的产品（版本拿不到或未匹配到周期，不代表安全）</div><ul class="chips">')
+      for (const item of eolUnknown) out.push(`<li>${esc(item)}</li>`)
       out.push('</ul>')
     }
     out.push('</div>')
@@ -4063,7 +5428,7 @@ function buildAssetHtml(result, trend = []) {
     out.push('</article>')
   }
   if (unmapped.length > 0) {
-    out.push('<div class="card"><div class="fp-title">未纳入 OSV 核对的指纹</div><ul class="chips">')
+    out.push('<div class="card"><div class="fp-title">未纳入 OSV 核对的指纹</div><p class="more">按原因分类标注：no-osv-ecosystem / version-not-exposed / no-intel-source / budget-exceeded / local-binary；未纳入核对不等于安全。</p><ul class="chips">')
     for (const item of unmapped) out.push(`<li>${esc(item)}</li>`)
     out.push('</ul></div>')
   }
@@ -4084,7 +5449,9 @@ function buildAssetHtml(result, trend = []) {
   out.push('<li>本卡片仅包含授权范围内的 TCP 连通性、TLS 证书与 HTTP HEAD 响应头等非侵入式指纹信息。</li>')
   out.push('<li>未进行漏洞验证或利用、未发送攻击载荷、未尝试登录或绕过认证、未做目录爆破或压力测试。</li>')
   out.push('<li>开放端口不等于存在漏洞；结果仅代表扫描时间点的状态，请结合资产变更与授权范围一并归档。</li>')
-  out.push('<li>指纹版本来自 HTTP Server、X-Powered-By 或服务横幅，可能被改写、缺失或与底层组件不一致；OSV 以开源包生态为单位，只核对映射表中的产品；命中不等于可被利用，未命中不等于安全。</li>')
+  out.push('<li>指纹版本来自本机二进制版本、HTTP Server、X-Powered-By、X-Runtime、X-Generator、只读协议版本查询或服务横幅，可能被改写、缺失或与底层组件不一致；OSV 以开源包生态为单位，只核对映射表中的产品；命中不等于可被利用，未命中不等于安全；未纳入核对按原因分类标注，未纳入不等于安全。</li>')
+  out.push('<li>TLS 旧协议探测采用锁定版本 + @SECLEVEL=0 的只读握手逐版本三态判断（enabled / refused / not-probeable / indeterminate）；SSLv2/SSLv3 无法由 Node/OpenSSL 3.x 发起握手，固定标注 not-probeable；not-probeable 与 indeterminate 均表示未判定，不代表已禁用或安全。</li>')
+  out.push('<li>本机监听面归属为显式开关（allowLocalSurface / localSurface）：读取本机监听端口与进程信息，可执行文件路径 exePath 仅在 includePaths=true 时写入报告且永不进入 Webhook；回环监听不计为网络暴露面，清单外监听只作覆盖提示，不会自动扫描。</li>')
   out.push('<li>配置与暴露面风险基于本次协商到的 TLS 参数、证书信息、HTTP 响应头与横幅自动判断，属于启发式提示，可能受反向代理、自定义配置或认证网关影响，请结合人工核实。</li>')
   out.push('<li>生命周期（EOL）数据来自公开接口 endoflife.date，仅覆盖其收录的产品；发行版回移补丁、厂商扩展支持等情况需以实际支持策略为准，EOL 判断不等于存在可直接利用漏洞。</li>')
   out.push('<li>公网目标（授权清单中 allowPublic / allowPublicTargets 放行）上的暴露服务与旧 TLS 协议等风险会按暴露面上调等级（最高为紧急）；公网未授权的目标不会扫描，而是列为“范围缺口”并在风险列表与看板中持续提示。</li>')
@@ -4693,6 +6060,7 @@ const ASSET_FINGERPRINT_SCHEMA = {
     ecosystem: { type: 'string' },
     package: { type: 'string' },
     version: { type: 'string' },
+    attributionSource: { type: 'string' },
     severity: { type: 'string' },
     vulnCount: { type: 'number' },
     kevCount: { type: 'number' },
@@ -4701,7 +6069,7 @@ const ASSET_FINGERPRINT_SCHEMA = {
     error: { type: 'string' },
   },
   required: [
-    'name', 'address', 'port', 'product', 'ecosystem', 'package', 'version',
+    'name', 'address', 'port', 'product', 'ecosystem', 'package', 'version', 'attributionSource',
     'severity', 'vulnCount', 'kevCount', 'maxEpss', 'vulns', 'error',
   ],
 }
@@ -4719,15 +6087,70 @@ const ASSET_EOL_SCHEMA = {
     cycle: { type: 'string' },
     status: { type: 'string' },
     eolDate: { type: 'string' },
+    extendedSupport: { type: 'string' },
     latest: { type: 'string' },
     latestReleaseDate: { type: 'string' },
     outdated: { type: 'boolean' },
     error: { type: 'string' },
+    os: { type: 'boolean' },
   },
   required: [
-    'name', 'address', 'port', 'product', 'slug', 'version', 'cycle', 'status',
-    'eolDate', 'latest', 'latestReleaseDate', 'outdated', 'error',
+    'name', 'address', 'port', 'product', 'slug', 'version', 'cycle', 'status', 'eolDate',
+    'extendedSupport', 'latest', 'latestReleaseDate', 'outdated', 'error', 'os',
   ],
+}
+
+const ASSET_TLS_PROBE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    negotiated: { type: 'string' },
+    tls13: { type: 'string' },
+    tls12: { type: 'string' },
+    tls11: { type: 'string' },
+    tls10: { type: 'string' },
+    ssl3: { type: 'string' },
+    ssl2: { type: 'string' },
+    reason: { type: 'string' },
+  },
+  required: ['negotiated', 'tls13', 'tls12', 'tls11', 'tls10', 'ssl3', 'ssl2', 'reason'],
+}
+
+const ASSET_LOCAL_SURFACE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    requested: { type: 'boolean' },
+    available: { type: 'boolean' },
+    source: { type: 'string' },
+    reason: { type: 'string' },
+    totals: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        listeners: { type: 'number' },
+        all: { type: 'number' },
+        loopback: { type: 'number' },
+        specific: { type: 'number' },
+      },
+      required: ['listeners', 'all', 'loopback', 'specific'],
+    },
+    gaps: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          port: { type: 'number' },
+          bind: { type: 'string' },
+          processName: { type: 'string' },
+          service: { type: 'string' },
+        },
+        required: ['port', 'bind', 'processName', 'service'],
+      },
+    },
+  },
+  required: ['requested', 'available', 'source', 'reason', 'totals', 'gaps'],
 }
 
 const ASSET_SCOPE_GAP_SCHEMA = {
@@ -4865,7 +6288,9 @@ function collectWebhookReasons(result) {
         .slice(0, 5)
         .map(
           (check) =>
-            `${check.product} ${check.version}（${check.status === 'eol' ? '已停止维护' : '即将停止维护'}${check.eolDate ? ` ${check.eolDate}` : ''}）`,
+            check.os
+              ? `${check.product}（${check.status === 'eol' ? '已停止维护' : '即将停止维护'}${check.eolDate ? ` ${check.eolDate}` : ''}）`
+              : `${check.product} ${check.version}（${check.status === 'eol' ? '已停止维护' : '即将停止维护'}${check.eolDate ? ` ${check.eolDate}` : ''}）`,
         )
         .join('；')}${eolAlerts.length > 5 ? ' 等' : ''}`,
     )
@@ -4974,6 +6399,22 @@ function buildGenericWebhookPayload(result, reasons, title, markdown) {
 }
 
 async function pushAssetWebhook(config, result, reasons) {
+  // 隐私边界：Webhook 载荷永不含本机可执行文件路径 exePath
+  result = {
+    ...result,
+    results: (result.results || []).map((item) => ({
+      ...item,
+      ports: (item.ports || []).map((port) => {
+        const { exePath: _drop, ...rest } = port || {}
+        return rest
+      }),
+    })),
+    risks: (result.risks || []).map((risk) => ({
+      ...risk,
+      detail: String(risk.detail ?? '').replace(/，路径 [^。]*?。/g, '。'),
+    })),
+  }
+  reasons = (reasons || []).map((reason) => String(reason).replace(/，路径 [^。]*?。/g, '。'))
   const title = `资产巡检${reasons.length > 0 ? '告警' : '日报'}｜${result.authorizationRef}`
   const markdown = buildWebhookMarkdown(result, reasons, title)
   const endpoint = new URL(config.url.toString())
@@ -5071,7 +6512,7 @@ const ASSET_RISK_SCHEMA = {
 export const assetScanTool = {
   name: 'asset_scan',
   description:
-    '在已获得书面授权的范围内，对登记在授权范围清单（JSON）中的资产做非侵入式盘点：TCP 端口连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头（含安全响应头）与简单服务横幅，识别配置与暴露面风险（旧 TLS 协议/弱加密套件、证书过期/即将到期/自签、缺失 HSTS/CSP 等安全响应头、VNC(RFB)/Redis/MongoDB/Docker API/Elasticsearch/Memcached 等疑似暴露、敏感端口开放），核对 OSV 漏洞与 endoflife.date 生命周期（EOL），可选生成 Markdown 报告或单文件 HTML 巡检卡片（output 以 .html 结尾）。硬性约束：只扫描清单列出的目标与端口；省略 confirm 时仅做 dry-run 预检、不发起任何网络请求；必须传入与清单中 authorizationRef 完全一致的 confirm 才会真正发包；清单需包含授权人、授权编号、有效期；拒绝云元数据/链路本地/组播地址和超出上限的网段；公网目标默认不扫描，并在 scopeGaps/risks 中列为“范围缺口”明确告警，必须在资产上设置 allowPublic=true 或清单级 allowPublicTargets=true 才放行（放行后公网目标的暴露服务/旧 TLS 等风险上调，最高为 critical 紧急）；单次最多 64 个目标、24 端口/目标、1200 次连接。只做连通性与指纹识别，不做漏洞验证、不发送攻击载荷、不尝试登录或绕过认证、不做目录爆破或压力测试。每次实际扫描会保存历史快照（含摘要用于趋势看板）并与上次结果对比（新增开放端口、已关闭端口、指纹/状态变化），还会把识别到的服务指纹版本（映射表覆盖 Jetty、Undertow、Gunicorn、Werkzeug、Twisted Web、CherryPy、Waitress、Tornado、aiohttp、Uvicorn、Daphne、mod_wsgi、Meinheld、WEBrick、Phusion Passenger、Cowboy 等；nginx、Apache、IIS、PHP、OpenSSH、OpenResty、Tomcat/Coyote 等标注为未覆盖）交给 OSV 核对已知漏洞。当用户要求巡检自有资产、盘点开放端口、识别服务指纹、对比新增端口或做定时巡检时调用；需要跨多次巡检的趋势看板时配合 asset_dashboard 生成。可选把结果推送到 Webhook：按域名自动识别企业微信、钉钉、飞书机器人，其他地址发送通用 JSON；默认仅在有新增开放端口、指纹变化、证书 30 天内到期、EOL 风险、范围缺口或高风险/紧急项时推送，也可设为每次都推送（巡检日报）。',
+    '在已获得书面授权的范围内，对登记在授权范围清单（JSON）中的资产做非侵入式盘点：TCP 端口连通性、TLS 证书与协商协议/套件、HTTP HEAD 响应头（含安全响应头）与简单服务横幅，识别配置与暴露面风险（旧 TLS 协议/弱加密套件、证书过期/即将到期/自签、缺失 HSTS/CSP 等安全响应头、VNC(RFB)/Redis/MongoDB/Docker API/Elasticsearch/Memcached 等疑似暴露、敏感端口开放），核对 OSV 漏洞与 endoflife.date 生命周期（EOL），可选生成 Markdown 报告或单文件 HTML 巡检卡片（output 以 .html 结尾）。硬性约束：只扫描清单列出的目标与端口；省略 confirm 时仅做 dry-run 预检、不发起任何网络请求；必须传入与清单中 authorizationRef 完全一致的 confirm 才会真正发包；清单需包含授权人、授权编号、有效期；拒绝云元数据/链路本地/组播地址和超出上限的网段；公网目标默认不扫描，并在 scopeGaps/risks 中列为“范围缺口”明确告警，必须在资产上设置 allowPublic=true 或清单级 allowPublicTargets=true 才放行（放行后公网目标的暴露服务/旧 TLS 等风险上调，最高为 critical 紧急）；单次最多 64 个目标、24 端口/目标、1200 次连接。只做连通性与指纹识别，不做漏洞验证、不发送攻击载荷、不尝试登录或绕过认证、不做目录爆破或压力测试。每次实际扫描会保存历史快照（含摘要用于趋势看板）并与上次结果对比（新增开放端口、已关闭端口、指纹/状态变化），还会把识别到的服务指纹版本（映射表覆盖 Jetty、Undertow、Gunicorn、Werkzeug、Twisted Web、CherryPy、Waitress、Tornado、aiohttp、Uvicorn、Daphne、mod_wsgi、Meinheld、WEBrick、Phusion Passenger、Cowboy 等；nginx、Apache、IIS、PHP、OpenSSH、OpenResty、Tomcat/Coyote 等标注为未覆盖）交给 OSV 核对已知漏洞。当用户要求巡检自有资产、盘点开放端口、识别服务指纹、对比新增端口或做定时巡检时调用；需要跨多次巡检的趋势看板时配合 asset_dashboard 生成。可选把结果推送到 Webhook：按域名自动识别企业微信、钉钉、飞书机器人，其他地址发送通用 JSON；默认仅在有新增开放端口、指纹变化、证书 30 天内到期、EOL 风险、范围缺口或高风险/紧急项时推送，也可设为每次都推送（巡检日报）。可选能力：清单开启 allowLocalSurface / 资产 localSurface 时可采集本机监听面（端口→进程/服务/文件版本，失败可改用 localListenersPath 提供的导出 JSON），合并到开放端口并对比授权清单给出“监听面大于授权清单”覆盖风险，回环监听不计为暴露面，Webhook 永不包含 exePath；对 TLS 端口默认追加 TLS 1.0/1.1 锁定版本三态探测（legacyTlsProbe，可关闭）；deepProbe=true 时对已确认的 Redis/Memcached/Docker API/Elasticsearch 端口发一次标准只读版本查询；指纹提取支持 本机二进制 / Server / 横幅 / probeVersion / X-Runtime / X-Generator / X-AspNet / 证书多信源并记录 attributionSource，未纳入 OSV 核对的条目带原因分类；EOL 覆盖扩充到 30+ 产品并支持 Windows / Ubuntu / Debian 本机操作系统生命周期，无法判定时写入 eolUnknown。',
   parameters: {
     type: 'object',
     properties: {
@@ -5113,6 +6554,21 @@ export const assetScanTool = {
         type: 'boolean',
         description:
           '可选，默认 false。false 时仅在有新增开放端口、指纹变化、证书 30 天内到期、EOL 风险或高风险项时推送；true 时每次扫描都推送（适合做巡检日报）',
+      },
+      includePaths: {
+        type: 'boolean',
+        description:
+          '可选，默认 false。仅当清单开启本机监听面归属（allowLocalSurface / localSurface）时有效：为 true 才把进程可执行文件路径 exePath 写入 JSON 结果与文件报告；无论是否开启，exePath 永不进入 Webhook 载荷',
+      },
+      legacyTlsProbe: {
+        type: 'boolean',
+        description:
+          '可选，默认 true。对已确认支持 TLS 的端口追加 TLS 1.0 / 1.1 的锁定版本只读握手探测（客户端使用 @SECLEVEL=0 才能真实发起旧协议握手），区分 enabled / refused / not-probeable / indeterminate；SSLv2/SSLv3 无法由 Node/OpenSSL 3.x 发起，固定标注 not-probeable',
+      },
+      deepProbe: {
+        type: 'boolean',
+        description:
+          '可选，默认 false。对已由响应头/横幅确认的 Redis、Memcached、Docker Remote API、Elasticsearch 端口发送一次对应协议的标准只读版本查询（Redis INFO server、Memcached version、Docker GET /version、Elasticsearch GET /），用于把“端口开着但无版本”变成可进入 OSV/EOL 的产品版本；不做认证、不发畸形包或攻击载荷',
       },
     },
     required: ['path'],
@@ -5163,6 +6619,20 @@ export const assetScanTool = {
                     tlsCipher: { type: 'string' },
                     missingSecurityHeaders: { type: 'array', items: { type: 'string' } },
                     banner: { type: 'string' },
+                    tlsOnly: { type: 'string' },
+                    tlsProbe: ASSET_TLS_PROBE_SCHEMA,
+                    probeVersion: { type: 'string' },
+                    bind: { type: 'string' },
+                    processName: { type: 'string' },
+                    service: { type: 'string' },
+                    exePath: { type: 'string' },
+                    fileVersion: { type: 'string' },
+                    product: { type: 'string' },
+                    company: { type: 'string' },
+                    httpRuntime: { type: 'string' },
+                    httpGenerator: { type: 'string' },
+                    httpAspNet: { type: 'string' },
+                    httpJenkins: { type: 'string' },
                   },
                   required: [
                     'port',
@@ -5197,6 +6667,9 @@ export const assetScanTool = {
         risks: { type: 'array', items: ASSET_RISK_SCHEMA },
         eolChecks: { type: 'array', items: ASSET_EOL_SCHEMA },
         eolUnsupported: { type: 'array', items: { type: 'string' } },
+        eolUnknown: { type: 'array', items: { type: 'string' } },
+        localSurface: ASSET_LOCAL_SURFACE_SCHEMA,
+        deepProbes: { type: 'array', items: { type: 'string' } },
         notification: ASSET_NOTIFICATION_SCHEMA,
       },
       required: [
@@ -5225,6 +6698,9 @@ export const assetScanTool = {
         'risks',
         'eolChecks',
         'eolUnsupported',
+        'eolUnknown',
+        'localSurface',
+        'deepProbes',
         'notification',
       ],
     },
@@ -5265,7 +6741,21 @@ export const assetScanTool = {
     } catch (error) {
       throw new Error(`授权范围文件不是合法 JSON：${error?.message ?? error}`)
     }
-    const plan = parseScopeData(data)
+    const plan = parseScopeData(data, new Date(), {
+      legacyTlsProbe: args?.legacyTlsProbe !== false,
+      deepProbe: args?.deepProbe === true,
+      forScan: true,
+    })
+    const dryLocalSurface = {
+      requested: plan.localSurfaceRequested,
+      available: false,
+      source: 'none',
+      reason: plan.localSurfaceRequested
+        ? 'dry-run 预检未采集本机监听面，确认扫描后才会采集'
+        : '未启用本机监听面归属（清单需设置 allowLocalSurface 或资产设置 localSurface）',
+      totals: { listeners: 0, all: 0, loopback: 0, specific: 0 },
+      gaps: [],
+    }
     const planLines = plan.assets.map(
       (asset) => `${asset.name}（${asset.address || `${asset.target}，域名执行时解析`}${asset.isPublic ? '，公网' : ''}）：端口 ${asset.ports.join(', ')}`,
     )
@@ -5310,6 +6800,9 @@ export const assetScanTool = {
         risks: [],
         eolChecks: [],
         eolUnsupported: [],
+        eolUnknown: [],
+        localSurface: dryLocalSurface,
+        deepProbes: [],
         notification: emptyAssetNotification(),
       }
     }
@@ -5384,9 +6877,68 @@ export const assetScanTool = {
     if (jobs.length > ASSET_MAX_CHECKS) {
       throw new Error(`域名解析后连接次数超限：${jobs.length} 次，单次最多 ${ASSET_MAX_CHECKS} 次`)
     }
-    const outcomes = await mapLimit(jobs, ASSET_CONCURRENCY, async (job) => {
+    // 本机监听面归属（可选）：任何失败只降级为 unavailable，不中断扫描
+    const includePaths = args?.includePaths === true
+    let localSurfaceCtx = { output: dryLocalSurface, byPort: null, os: null }
+    if (plan.localSurfaceRequested) {
+      const explicitPath =
+        targets
+          .filter((target) => target.localSurface === true)
+          .map((target) => target.localListenersPath)
+          .find(Boolean) ||
+        plan.localListenersPath ||
+        ''
+      try {
+        localSurfaceCtx = await collectLocalSurface({
+          requested: true,
+          localListenersPath: explicitPath ? resolve(dirname(scopePath), explicitPath) : '',
+        })
+      } catch (error) {
+        localSurfaceCtx = {
+          output: {
+            requested: true,
+            available: false,
+            source: 'unavailable',
+            reason: `本机监听面采集异常：${error?.message ?? error}`,
+            totals: { listeners: 0, all: 0, loopback: 0, specific: 0 },
+            gaps: [],
+          },
+          byPort: null,
+          os: null,
+        }
+      }
+    }
+    // 连接预算：先用基础探测占满 jobs，剩余预算按“公网目标 > 可能的 TLS 端口 > 其它”顺序分配给旧协议探测与深度版本查询
+    const scheduledJobs = [...jobs].sort(
+      (a, b) =>
+        Number(b.target.isPublic === true) - Number(a.target.isPublic === true) ||
+        Number(isLikelyTlsPort(b.port)) - Number(isLikelyTlsPort(a.port)),
+    )
+    const budget = { remaining: Math.max(0, ASSET_MAX_CHECKS - jobs.length) }
+    let extraChecks = 0
+    const deepProbes = []
+    const deepProbeNotes = []
+    const probeOptions = {
+      legacyTlsProbe: plan.legacyTlsProbe,
+      deepProbe: plan.deepProbe,
+      takeProbe: () => {
+        if (budget.remaining <= 0) return false
+        budget.remaining -= 1
+        return true
+      },
+      onExtraCheck: () => {
+        extraChecks += 1
+      },
+      onDeepProbe: (usage) => {
+        if (!deepProbes.includes(usage)) deepProbes.push(usage)
+      },
+      onDeepProbeNote: (note) => {
+        if (!deepProbeNotes.includes(note)) deepProbeNotes.push(note)
+      },
+    }
+    const outcomes = await mapLimit(scheduledJobs, ASSET_CONCURRENCY, async (job) => {
       if (exec?.signal?.aborted) throw new Error('扫描已取消')
-      return { job, probe: await probePort(job.target.address, job.port, job.target.sni || '') }
+      return { job, probe: await probePort(job.target.address, job.port, job.target.sni || '', probeOptions) }
     })
     const results = targets.map((target) => ({
       name: target.name,
@@ -5399,6 +6951,20 @@ export const assetScanTool = {
         .map((item) => item.probe.entry)
         .sort((a, b) => a.port - b.port),
     }))
+    const localSurfaceOut = localSurfaceCtx.output
+    let localSurfaceCoverage = null
+    if (localSurfaceCtx.byPort) {
+      results.forEach((item, index) => {
+        // 只把本机监听归属合并到显式开启 localSurface 的目标，避免把本机进程信息误挂到远程主机
+        if (targets[index]?.localSurface !== true) return
+        for (const port of item.ports) {
+          const listener = pickLocalListener(localSurfaceCtx.byPort, port.port, item.address)
+          if (listener) applyLocalListenerToPort(port, listener, includePaths)
+        }
+      })
+      localSurfaceCoverage = computeLocalSurfaceGaps(localSurfaceCtx.byPort, plan)
+      localSurfaceOut.gaps = localSurfaceCoverage.gaps
+    }
     const finished = new Date()
     const openPorts = results.reduce((sum, item) => sum + item.ports.length, 0)
     const durationMs = finished.getTime() - started.getTime()
@@ -5439,17 +7005,32 @@ export const assetScanTool = {
     }
     let eolChecks = []
     let eolUnsupported = []
+    let eolUnknown = []
     try {
       const eol = await checkAssetEol(results, exec?.signal)
       eolChecks = eol.checks
       eolUnsupported = eol.unsupported
+      eolUnknown = [...eol.unknown]
     } catch (error) {
       warnings.push(`生命周期（EOL）核对失败（${cleanText(error?.message ?? String(error), 100)}）`)
     }
+    // 本机操作系统生命周期核对（依赖 localSurface 采集到的 OS 信息）
+    if (localSurfaceCtx.os) {
+      try {
+        const osEol = await checkOsEol(localSurfaceCtx.os, exec?.signal)
+        eolChecks = [...eolChecks, ...osEol.checks]
+        eolUnknown = [...eolUnknown, ...osEol.unknown]
+      } catch (error) {
+        warnings.push(`本机操作系统生命周期核对失败（${cleanText(error?.message ?? String(error), 100)}）`)
+      }
+    }
+    if (deepProbeNotes.length > 0) warnings.push(...deepProbeNotes)
+    const publicHost = results.some((item) => item.isPublic === true)
     const risks = sortRisks([
       ...results.flatMap((item) => item.ports.flatMap((port) => collectPortRisks(item, port))),
-      ...eolRisks(eolChecks),
+      ...eolRisks(eolChecks, { publicHost }),
       ...gapRisks(scopeGaps),
+      ...coverageRisk(localSurfaceOut, localSurfaceCoverage),
     ])
     if (historyFile) {
       try {
@@ -5460,14 +7041,22 @@ export const assetScanTool = {
           eolChecks,
           scopeGaps,
           diff,
-          executedChecks: jobs.length,
+          executedChecks: jobs.length + extraChecks,
         })
+        // 历史快照不保存本机可执行文件路径（exePath 仅用于本次显式开启 includePaths 的报告）
+        const historyResults = results.map((item) => ({
+          ...item,
+          ports: item.ports.map((port) => {
+            const { exePath: _drop, ...rest } = port
+            return rest
+          }),
+        }))
         await appendAssetHistory(historyFile, {
           finishedAt: finished.toISOString(),
           startedAt: started.toISOString(),
           authorizationRef: plan.authorizationRef,
           scope: plan.scope,
-          results,
+          results: historyResults,
           scopeGaps,
           summary,
         })
@@ -5481,20 +7070,25 @@ export const assetScanTool = {
     const diffText = describeDiff(diff)
     const fingerprintText = summarizeFingerprintChecks(fingerprintChecks, fingerprintUnmapped)
     const riskText = summarizeRisks(risks)
-    const eolText = summarizeEol(eolChecks, eolUnsupported)
+    const eolText = summarizeEol(eolChecks, eolUnsupported, eolUnknown)
     const scopeGapText = summarizeScopeGaps(scopeGaps)
+    const localSurfaceText = summarizeLocalSurface(localSurfaceOut)
+    const deepProbeText =
+      deepProbes.length > 0 ? `只读协议版本查询（deepProbe）：${deepProbes.join('；')}。` : ''
     const text =
       `授权扫描完成（授权编号 ${plan.authorizationRef}，范围「${plan.scope}」，耗时 ${(durationMs / 1000).toFixed(1)}s）：` +
       `扫描 ${targets.length} 个目标 / ${jobs.length} 次连接，${openPorts} 个端口开放。` +
       (scopeGapText ? `${scopeGapText}` : '') +
+      (localSurfaceText ? `${localSurfaceText}` : '') +
       (detailLines.length > 0 ? `开放端口：${detailLines.join('；')}。` : '未发现开放端口。') +
       (diffText ? `巡检对比：${diffText}` : '') +
       riskText +
       eolText +
       fingerprintText +
+      deepProbeText +
       (skipped.length > 0 ? `跳过：${skipped.join('；')}。` : '') +
       (warnings.length > 0 ? `注意：${warnings.join('；')}。` : '') +
-      '本次仅做 TCP 连通、TLS 证书、HTTP HEAD 响应头与横幅识别，未做漏洞验证或利用；结果仅代表扫描时间点的状态。'
+      '本次仅做 TCP 连通、TLS 证书、HTTP HEAD 响应头、横幅与显式开启的只读版本查询，未做漏洞验证或利用；结果仅代表扫描时间点的状态。'
 
     const result = {
       text,
@@ -5506,7 +7100,7 @@ export const assetScanTool = {
       validUntil: plan.validUntil,
       plannedHosts: plan.plannedHosts,
       plannedChecks: plan.plannedChecks,
-      executedChecks: jobs.length,
+      executedChecks: jobs.length + extraChecks,
       openPorts,
       results,
       skipped,
@@ -5522,6 +7116,9 @@ export const assetScanTool = {
       risks,
       eolChecks,
       eolUnsupported,
+      eolUnknown,
+      localSurface: localSurfaceOut,
+      deepProbes,
       notification: emptyAssetNotification(),
     }
     if (reportPath) {
