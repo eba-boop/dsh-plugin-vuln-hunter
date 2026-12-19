@@ -17,10 +17,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Run plugin selftest (needs public internet: OSV / EPSS / KEV / endoflife.date)
+      - name: "Run plugin selftest (needs public internet: OSV / EPSS / KEV / endoflife.date)"
         run: node scripts/selftest.mjs
 
-      - name: CLI smoke test - scan with gate (pass case: plugin itself has zero deps)
+      - name: "CLI smoke test - scan with gate (pass case: plugin itself has zero deps)"
         run: node bin/vuln-hunter.mjs scan package.json --fail-on high
 
       - name: CLI smoke test - SARIF + gate (fail case expects exit code 2)
