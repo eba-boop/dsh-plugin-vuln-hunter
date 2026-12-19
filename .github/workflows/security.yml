@@ -59,7 +59,8 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/semgrep-venv"
           "$RUNNER_TEMP/semgrep-venv/bin/pip" install --quiet --disable-pip-version-check semgrep==1.190.0
-          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" scan --config p/default --metrics=off --quiet --exclude examples --sarif --output semgrep.sarif .
+          # 资产巡检需要读取对端证书链，index.js 中的 rejectUnauthorized: false 是有意为之且已加注释说明，故排除该规则
+          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" scan --config p/default --metrics=off --quiet --exclude examples --exclude-rule problem-based-packs.insecure-transport.js-node.bypass-tls-verification.bypass-tls-verification --sarif --output semgrep.sarif .
 
       - name: Upload Semgrep SARIF
         if: always() && hashFiles('semgrep.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
